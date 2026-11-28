@@ -16,6 +16,14 @@
        "project": "~/Local/repoship/packages/workspace-state-worker/product-canary.alchemy.run.ts",
        "stages": ["production"],
        "stack": "RepoShipProductCanaryAdoption"
+     },
+     {
+       "project": "~/Local/health/infra/shared-infrastructure.ts",
+       "stages": ["production"]
+     },
+     {
+       "project": "~/Local/health/infra/application.ts",
+       "stages": ["production"]
      }
    ]
  }
