@@ -25,6 +25,9 @@
     "./render.ts",
     "./tool-output.ts",
     "./webfetch.ts",
+    "./search-providers.ts",
+    "./search-router.ts",
+    "./websearch.ts",
     "./test/**/*.ts"
   ]
 }
