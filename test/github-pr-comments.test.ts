@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  parseGitHubRepo,
-  parseOwnerNameRepo,
   selectCommentsForOutput,
   type NormalizedComment,
 } from "../extensions/github-pr-comments.ts";
@@ -16,24 +14,6 @@ function comment(id: number, body = `comment ${id}`): NormalizedComment {
     body,
   };
 }
-
-test("parseGitHubRepo accepts common GitHub remote URL forms", () => {
-  assert.equal(parseGitHubRepo("git@github.com:owner/repo.git"), "owner/repo");
-  assert.equal(parseGitHubRepo("https://github.com/owner/repo.git"), "owner/repo");
-  assert.equal(parseGitHubRepo("ssh://git@github.com/owner/repo.git"), "owner/repo");
-  assert.equal(parseGitHubRepo("https://example.com/owner/repo.git"), undefined);
-});
-
-test("parseOwnerNameRepo accepts only a GitHub owner/name slug", () => {
-  assert.equal(parseOwnerNameRepo(" owner/repo "), "owner/repo");
-  assert.equal(parseOwnerNameRepo("owner"), undefined);
-  assert.equal(parseOwnerNameRepo("owner/repo/extra"), undefined);
-  assert.equal(parseOwnerNameRepo("https://github.com/owner/repo"), undefined);
-  assert.equal(parseOwnerNameRepo("../.."), undefined);
-  assert.equal(parseOwnerNameRepo("owner/.."), undefined);
-  assert.equal(parseOwnerNameRepo("./repo"), undefined);
-  assert.equal(parseOwnerNameRepo("owner/.github"), "owner/.github");
-});
 
 test("comment limits keep the newest comments in chronological order", () => {
   const selection = selectCommentsForOutput(

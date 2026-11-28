@@ -15,7 +15,9 @@ import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-codin
 import {
 	CLIPROXYAPI_PROVIDER_ID as PROVIDER_ID,
 	resolveCLIProxyAPIConnection,
+	type CLIProxyAPIConnection,
 	type CLIProxyAPIEnvironment,
+	type ResolveCLIProxyAPIConnectionOptions,
 } from "./cliproxyapi/client.ts";
 
 // Pi v1 providers can also register image and classifier models; this catalog is chat-only.
@@ -236,6 +238,9 @@ const FALLBACK_MODELS = addSolFastVariant([
 	fallbackModel("gpt-6-luna", "GPT 6.0 Luna", 272_000, 128_000, ["low", "medium", "high", "xhigh", "max"]),
 	fallbackModel("gpt-6-sol", "GPT 6.0 Sol", 272_000, 128_000, ["low", "medium", "high", "xhigh", "max"]),
 	fallbackModel("gpt-6.1-sol", "GPT 6.1 Sol", 500_000, 128_000, ["low", "medium", "high", "xhigh", "max"]),
+	// GPT-6.2 rejects reasoning effort none and minimal, so it has no `off` or `minimal` level.
+	fallbackModel("gpt-6.2-astra", "GPT 6.2 Astra", 272_000, 128_000, ["low", "medium", "high", "xhigh", "max"]),
+	fallbackModel("gpt-6.2-sol", "GPT 6.2 Sol", 500_000, 128_000, ["low", "medium", "high", "xhigh", "max"]),
 	fallbackModel("grok-4.6", "Grok 4.6", 500_000, 65_536, ["low", "medium", "high", "xhigh"]),
 	fallbackModel("grok-4.7", "Grok 4.7", 500_000, 65_536, ["low", "medium", "high", "xhigh"]),
 ]);
@@ -285,13 +290,36 @@ function storedModels(
 	return models.length > 0 ? models : undefined;
 }
 
+function connectionOrProblem(
+	environment: CLIProxyAPIEnvironment,
+	options: ResolveCLIProxyAPIConnectionOptions,
+): { readonly _tag: "ok"; readonly connection: CLIProxyAPIConnection } | { readonly _tag: "err"; readonly message: string } {
+	try {
+		return { _tag: "ok", connection: resolveCLIProxyAPIConnection(environment, options) };
+	} catch (error) {
+		return { _tag: "err", message: error instanceof Error ? error.message : String(error) };
+	}
+}
+
 // Pi awaits the no-network refresh phases before the session starts, so startup only reads the
 // stored snapshot; the live catalog is fetched in Pi's background refresh and persisted for next launch.
+// A host without CLIProxyAPI configuration (for example after /transfer) gets no provider and one warning.
 export default function cliProxyAPIModels(
 	pi: ExtensionAPI,
 	environment: CLIProxyAPIEnvironment = process.env,
+	options: ResolveCLIProxyAPIConnectionOptions = {},
 ): void {
-	const connection = resolveCLIProxyAPIConnection(environment);
+	const resolved = connectionOrProblem(environment, options);
+	if (resolved._tag === "err") {
+		let warned = false;
+		pi.on("session_start", (_event, ctx) => {
+			if (warned || !ctx.hasUI) return;
+			warned = true;
+			ctx.ui.notify(`CLIProxyAPI models are unavailable: ${resolved.message}`, "warning");
+		});
+		return;
+	}
+	const { connection } = resolved;
 
 	pi.registerProvider(PROVIDER_ID, {
 		name: "CLIProxyAPI",

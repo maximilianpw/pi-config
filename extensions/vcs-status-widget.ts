@@ -1,6 +1,4 @@
-import { execFile } from "node:child_process";
 import { basename, parse, resolve } from "node:path";
-import { promisify } from "node:util";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -8,19 +6,11 @@ import type {
   ThemeColor,
 } from "@earendil-works/pi-coding-agent";
 
-const execFileAsync = promisify(execFile);
+import { detectVcs, runVcsCommand, type RunVcsCommand, type VcsKind } from "./shared/vcs.ts";
+
+export type { RunVcsCommand } from "./shared/vcs.ts";
+
 const WIDGET_ID = "vcs-status-widget";
-
-export type RunVcsCommand = (command: string, args: string[], cwd: string) => Promise<string>;
-
-async function run(command: string, args: string[], cwd: string): Promise<string> {
-  const { stdout } = await execFileAsync(command, args, {
-    cwd,
-    timeout: 2_000,
-    maxBuffer: 1024 * 1024,
-  });
-  return stdout.trimEnd();
-}
 
 function changedFileLabel(count: number) {
   const fileLabel = count === 1 ? "file" : "files";
@@ -116,26 +106,11 @@ async function getGitSummary(cwd: string, runCommand: RunVcsCommand) {
   return ` ${label} · ${changedFileLabel(changed)}`;
 }
 
-type VcsKind = "jj" | "git";
-
-async function detectVcs(cwd: string, runCommand: RunVcsCommand): Promise<VcsKind | undefined> {
-  try {
-    await runCommand("jj", ["root", "--ignore-working-copy"], cwd);
-    return "jj";
-  } catch {}
-  try {
-    await runCommand("git", ["rev-parse", "--show-toplevel"], cwd);
-    return "git";
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * Summarizes the working copy. Detected repositories are remembered per cwd so later
  * refreshes spawn a single process; directories without a VCS are probed again.
  */
-export function createSummarizer(runCommand: RunVcsCommand = run) {
+export function createSummarizer(runCommand: RunVcsCommand = runVcsCommand) {
   const detected = new Map<string, VcsKind>();
   return async (cwd: string) => {
     const kind = detected.get(cwd) ?? (await detectVcs(cwd, runCommand));
@@ -145,7 +120,7 @@ export function createSummarizer(runCommand: RunVcsCommand = run) {
   };
 }
 
-export function getSummary(cwd: string, runCommand: RunVcsCommand = run) {
+export function getSummary(cwd: string, runCommand: RunVcsCommand = runVcsCommand) {
   return createSummarizer(runCommand)(cwd);
 }
 

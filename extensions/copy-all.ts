@@ -1,6 +1,7 @@
 import {
   copyToClipboard,
   type ExtensionAPI,
+  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
 function textFromContent(content: unknown) {
@@ -24,6 +25,20 @@ function textFromContent(content: unknown) {
     .join("\n");
 }
 
+/** One `ROLE:\ntext` section per user or assistant message with text on the branch. */
+export function conversationSections(branch: readonly SessionEntry[]): string[] {
+  return branch
+    .filter((entry) => entry.type === "message")
+    .map((entry) => entry.message)
+    .filter((message) => message.role === "user" || message.role === "assistant")
+    .map((message) => ({
+      role: message.role,
+      content: textFromContent(message.content).trim(),
+    }))
+    .filter(({ content }) => content)
+    .map(({ role, content }) => `${role.toUpperCase()}:\n${content}`);
+}
+
 export default function copyAll(pi: ExtensionAPI) {
   pi.registerCommand("copy-all", {
     description:
@@ -31,19 +46,7 @@ export default function copyAll(pi: ExtensionAPI) {
     handler: async (_args, ctx) => {
       await ctx.waitForIdle();
 
-      const sections = ctx.sessionManager
-        .getBranch()
-        .filter((entry) => entry.type === "message")
-        .map((entry) => entry.message)
-        .filter(
-          (message) => message.role === "user" || message.role === "assistant",
-        )
-        .map((message) => ({
-          role: message.role,
-          content: textFromContent(message.content).trim(),
-        }))
-        .filter(({ content }) => content)
-        .map(({ role, content }) => `${role.toUpperCase()}:\n${content}`);
+      const sections = conversationSections(ctx.sessionManager.getBranch());
 
       if (sections.length === 0) {
         ctx.ui.notify("No user or assistant messages to copy", "info");

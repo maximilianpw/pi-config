@@ -9,6 +9,7 @@
  */
 import { readFile, rm } from "node:fs/promises";
 import { extname } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   DEFAULT_MAX_BYTES,
@@ -190,7 +191,16 @@ export function secretFileArgument(
   const [name, ...rest] = command;
   const candidates: string[] = [];
   if (name === "upload") candidates.push(...rest.slice(1));
+  // `open` accepts an HTML file path, which loads the file into the page.
+  if (name === "open" && rest[0] !== undefined) candidates.push(rest[0]);
   rest.forEach((value, index) => {
+    if (/^file:\/\//i.test(value)) {
+      try {
+        candidates.push(fileURLToPath(value));
+      } catch {
+        // Not a usable file URL; agent-browser rejects it too.
+      }
+    }
     if (value.startsWith("@") && !ELEMENT_REF.test(value)) candidates.push(value.slice(1));
     if (value === "--curl" || value === "--params") {
       const next = rest[index + 1];

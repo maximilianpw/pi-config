@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
-    "check": "bun run typecheck"
+    "test": "node --import tsx --test test/*.test.ts",
+    "check": "bun run typecheck && bun run test"
   },
   "pi": {
     "extensions": [

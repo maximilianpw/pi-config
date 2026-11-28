@@ -6,6 +6,8 @@ import {
   fuzzyFilter,
 } from "@earendil-works/pi-tui";
 
+import { githubRepoFromRemoteListing } from "./shared/github-repo.ts";
+
 type GitHubIssue = {
   number: number;
   title: string;
@@ -22,25 +24,12 @@ function extractIssueToken(textBeforeCursor: string): string | undefined {
   return match?.[1];
 }
 
-export function parseGitHubRepo(remoteUrl: string): string | undefined {
-  const match = remoteUrl.match(
-    /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https?:\/\/(?:[^@/]+@)?github\.com\/)([^/]+\/[^/]+?)(?:\.git)?\/?$/,
-  );
-  return match?.[1];
-}
-
 async function resolveGitHubRepo(pi: ExtensionAPI, cwd: string): Promise<RepoResolution> {
   const result = await pi.exec("git", ["remote", "-v"], { cwd, timeout: 5_000 });
   if (result.code !== 0) return { ok: false, error: "cwd is not a git repository", silent: true };
 
-  for (const line of result.stdout.split("\n")) {
-    const remoteUrl = line.trim().split(/\s+/)[1];
-    if (!remoteUrl) continue;
-    const repo = parseGitHubRepo(remoteUrl);
-    if (repo) return { ok: true, repo };
-  }
-
-  return { ok: false, error: "repository has no GitHub remote", silent: true };
+  const repo = githubRepoFromRemoteListing(result.stdout);
+  return repo ? { ok: true, repo } : { ok: false, error: "repository has no GitHub remote", silent: true };
 }
 
 function formatIssueItem(issue: GitHubIssue): AutocompleteItem {

@@ -125,6 +125,29 @@ function registerForTest(): ProviderConfig {
 	return providerConfig;
 }
 
+test("a host without CLIProxyAPI configuration registers no provider and warns once", () => {
+	let registered = false;
+	let sessionStart: ((event: unknown, ctx: unknown) => void) | undefined;
+	const recordingApi = {
+		registerProvider() {
+			registered = true;
+		},
+		on(event: string, handler: (event: unknown, ctx: unknown) => void) {
+			if (event === "session_start") sessionStart = handler;
+		},
+	};
+	// SAFETY: Without configuration the extension uses only on(); this recording API supplies it.
+	cliProxyAPIModels(recordingApi as unknown as ExtensionAPI, {}, { configFilePath: null });
+	assert.equal(registered, false);
+
+	const warnings: string[] = [];
+	const ctx = { hasUI: true, ui: { notify: (message: string) => warnings.push(message) } };
+	sessionStart?.({}, ctx);
+	sessionStart?.({}, ctx);
+	assert.equal(warnings.length, 1);
+	assert.match(warnings[0] ?? "", /CLIPROXYAPI_ROOT_URL/);
+});
+
 type RefreshContext = Parameters<NonNullable<ProviderConfig["refreshModels"]>>[0];
 
 function refreshContext(overrides: Partial<RefreshContext>): RefreshContext {

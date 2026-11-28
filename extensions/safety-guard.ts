@@ -1,7 +1,8 @@
 /**
  * Guards agent tool calls against accidental damage: writes to protected paths (`.env`, `.git`, `.jj`,
- * `node_modules`, `/nix/store`, Pi's `auth.json`), Git hook bypasses, and dangerous shell operations that
- * need the user's confirmation. It is an accident guard, not a sandbox.
+ * `node_modules`, `/nix/store`, Pi's `auth.json`, Wrangler's generated `worker-configuration.d.ts`), Git
+ * hook bypasses, and operations that need the user's confirmation: reading a secrets file through any
+ * tool, and dangerous shell commands. It is an accident guard, not a sandbox.
  *
  * Bash commands are parsed with the shell walker shared with the Cloudflare deployment guard, so only words
  * of commands that actually run and real redirect targets decide anything. Quoted text, heredoc bodies,
@@ -9,7 +10,7 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import { protectedPathReason, secretFileLabel } from "./shared/protected-paths.ts";
+import { protectedPathReason, secretFileLabel, type ProtectedPathReason } from "./shared/protected-paths.ts";
 import {
   createShellState,
   executableName,
@@ -35,6 +36,23 @@ export type BashInspection = {
 
 const NO_VERIFY_REASON =
   "Blocked a Git hook bypass. Fix the failing Git hook, or ask the user for help instead of bypassing it.";
+
+/** What to do instead, for protected paths where the right move is not obvious. */
+const PROTECTED_PATH_HINTS: Partial<Record<ProtectedPathReason, string>> = {
+  "generated worker-configuration.d.ts": " It is generated: run `wrangler types` from the Worker project instead.",
+};
+
+function protectedPathMessage(action: string, reason: ProtectedPathReason, target: string): string {
+  return `Blocked ${action} on a protected path (${reason}): ${target}.${PROTECTED_PATH_HINTS[reason] ?? ""}`;
+}
+
+/** Commands that only print, test, or list their operands, so naming a secrets file reads nothing. */
+const NON_READING_COMMANDS = new Set([
+  "echo", "printf", "test", "[", "ls", "stat", "realpath", "readlink", "basename", "dirname",
+]);
+/** Tools other than `read` that take a path to search and return file contents. */
+const CONTENT_SEARCH_TOOLS = new Set(["grep", "ffgrep"]);
+const FIND_DELETE_COMMANDS = new Set(["rm", "unlink", "shred"]);
 
 /** Commands where every operand may be written, moved, or deleted. */
 const OPERAND_WRITERS = new Set([
@@ -89,18 +107,29 @@ function staticValues(words: readonly ShellWord[]): string[] {
   return words.flatMap((word) => (word.value === undefined ? [] : [word.value]));
 }
 
-function gitHookBypass(operands: readonly ShellWord[]): boolean {
+type GitInvocation = {
+  readonly subcommand: string | undefined;
+  readonly rest: readonly ShellWord[];
+  readonly overridesHooksPath: boolean;
+};
+
+/** Splits `git [global options] <subcommand> <args>`. */
+function parseGitInvocation(operands: readonly ShellWord[]): GitInvocation {
   let index = 0;
+  let overridesHooksPath = false;
   while (index < operands.length) {
     const value = operands[index]?.value;
     if (value === undefined || !value.startsWith("-")) break;
     if (value === "-c") {
-      if (/^core\.hookspath=/i.test(operands[index + 1]?.value ?? "")) return true;
+      if (/^core\.hookspath=/i.test(operands[index + 1]?.value ?? "")) overridesHooksPath = true;
       index += 2;
     } else index += GIT_GLOBAL_VALUE_OPTIONS.has(value) ? 2 : 1;
   }
-  const subcommand = operands[index]?.value;
-  const rest = operands.slice(index + 1);
+  return { subcommand: operands[index]?.value, rest: operands.slice(index + 1), overridesHooksPath };
+}
+
+function gitHookBypass({ subcommand, rest, overridesHooksPath }: GitInvocation): boolean {
+  if (overridesHooksPath) return true;
   for (let position = 0; position < rest.length; position += 1) {
     const value = rest[position]?.value;
     if (value === undefined) continue;
@@ -139,6 +168,43 @@ function writtenOperands(name: string, operands: readonly ShellWord[]): string[]
   return [];
 }
 
+/** Git commands that throw away uncommitted work with no way back. */
+function gitDiscardsWork({ subcommand, rest }: GitInvocation): boolean {
+  const values = staticValues(rest);
+  if (subcommand === "reset") return values.includes("--hard");
+  if (subcommand === "clean") {
+    return values.some((value) => value === "--force" || /^-[A-Za-z]*f/.test(value));
+  }
+  return false;
+}
+
+function findDeletes(values: readonly string[]): boolean {
+  return values.some(
+    (value, index) =>
+      value === "-delete" ||
+      (["-exec", "-execdir", "-ok", "-okdir"].includes(value) &&
+        FIND_DELETE_COMMANDS.has(executableName(values[index + 1] ?? ""))),
+  );
+}
+
+/** Secrets files a command would open: operands, `--option=path` values, and input redirects. */
+function secretReads(name: string, operands: readonly ShellWord[], simple: SimpleShellCommand, cwd: string): string[] {
+  const candidates = NON_READING_COMMANDS.has(name)
+    ? []
+    : staticValues(operands).flatMap((value) => {
+        if (!value.startsWith("-")) return [value];
+        const equals = value.indexOf("=");
+        return equals > 0 ? [value.slice(equals + 1)] : [];
+      });
+  for (const redirect of simple.redirects) {
+    if (redirect.kind === "read" && redirect.target?.value !== undefined) candidates.push(redirect.target.value);
+  }
+  return candidates.flatMap((candidate) => {
+    const label = secretFileLabel(candidate, cwd);
+    return label ? [`secret file read (${label}): ${candidate}`] : [];
+  });
+}
+
 function dangersOf(name: string, operands: readonly ShellWord[], privileged: boolean): string[] {
   const values = staticValues(operands);
   const dangers: string[] = [];
@@ -153,6 +219,7 @@ function dangersOf(name: string, operands: readonly ShellWord[], privileged: boo
     dangers.push("broad permission/ownership change");
   }
   if (SYSTEM_COMMANDS.has(name) || name.startsWith("mkfs.")) dangers.push("system/disk operation");
+  if (name === "find" && findDeletes(values)) dangers.push("find deletion");
   return dangers;
 }
 
@@ -167,7 +234,7 @@ function inspectSimpleCommand(
   for (const redirect of simple.redirects) {
     if (redirect.kind !== "write" || redirect.target?.value === undefined) continue;
     const reason = protectedPathReason(redirect.target.value, state.cwd);
-    if (reason) return `Blocked a shell redirect into a protected path (${reason}): ${redirect.target.value}`;
+    if (reason) return protectedPathMessage("a shell redirect", reason, redirect.target.value);
   }
   for (const [name, value] of HOOK_SKIP_ASSIGNMENTS) {
     if (simple.assignments.get(name) === value) return NO_VERIFY_REASON;
@@ -192,12 +259,15 @@ function inspectSimpleCommand(
 
   if (name === "git") {
     found.runsGit = true;
-    if (gitHookBypass(operands)) return NO_VERIFY_REASON;
+    const git = parseGitInvocation(operands);
+    if (gitHookBypass(git)) return NO_VERIFY_REASON;
+    if (gitDiscardsWork(git)) found.dangers.push("discarding uncommitted Git changes");
   }
   found.dangers.push(...dangersOf(name, operands, privileged));
+  found.dangers.push(...secretReads(name, operands, simple, state.cwd));
   for (const target of writtenOperands(name, operands)) {
     const reason = protectedPathReason(target, state.cwd);
-    if (reason) return `Blocked ${name} on a protected path (${reason}): ${target}`;
+    if (reason) return protectedPathMessage(name, reason, target);
   }
   return undefined;
 }
@@ -222,8 +292,11 @@ function inspectUnparsedBash(command: string): BashInspection {
     [/\brm\s+-[^\s]*[rf]/i, "recursive/forced remove"],
     [/\b(?:sudo|doas)\b/, "privileged command"],
     [/\b(?:curl|wget)\b[^\n|;]*\|\s*(?:sh|bash|zsh)\b/, "downloaded script execution"],
+    [/\bgit\s+(?:reset\s+[^\n;|&]*--hard|clean\s+[^\n;|&]*-[A-Za-z]*f)/, "discarding uncommitted Git changes"],
+    [/(?:^|[\s'"/])(?:\.env(?:\.[\w.-]+)?|auth\.json)(?=$|[\s'";|&)])/i, "secret file read"],
   ] as const;
-  const mentionsProtected = /(?:^|[\s'"/])(?:\.env\b|\.git\/|\.jj\/|node_modules\/|\/nix\/store\b)/.test(command);
+  const mentionsProtected =
+    /(?:^|[\s'"/])(?:\.env\b|\.git\/|\.jj\/|node_modules\/|\/nix\/store\b|worker-configuration\.d\.ts\b)/i.test(command);
   const writes = /(?:^|[^<\d&])>(?![&=])|\b(?:rm|mv|cp|tee|truncate|sed\s+-i)\b/.test(command);
   return {
     dangers: dangers.filter(([pattern]) => pattern.test(command)).map(([, label]) => label),
@@ -248,12 +321,12 @@ export default function (pi: ExtensionAPI) {
       if (typeof input.path !== "string") return undefined;
       const reason = protectedPathReason(input.path, ctx.cwd);
       if (!reason) return undefined;
-      const message = `Blocked ${event.toolName} to protected path (${reason}): ${input.path}`;
+      const message = protectedPathMessage(event.toolName, reason, input.path);
       if (ctx.hasUI) ctx.ui.notify(message, "warning");
       return { block: true, reason: message };
     }
 
-    if (event.toolName === "read") {
+    if (event.toolName === "read" || CONTENT_SEARCH_TOOLS.has(event.toolName)) {
       const input = event.input as ToolInputWithPath;
       if (typeof input.path !== "string") return undefined;
       const label = secretFileLabel(input.path, ctx.cwd);

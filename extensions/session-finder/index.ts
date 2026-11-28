@@ -106,6 +106,7 @@ async function openInCurrentSession(ctx: ExtensionCommandContext, hit: SessionSe
     const ok = await ctx.ui.confirm(
       "Switch branch?",
       "This message is on another branch of the session. Switch to the newest end of that branch (no summary)?",
+      { blockedKind: "question" },
     );
     if (!ok) return;
     if (!ctx.isIdle()) {
@@ -134,7 +135,7 @@ async function openInOtherSession(ctx: ExtensionCommandContext, hit: SessionSear
   if (modifiedMs && minutesAgo < 15) {
     lines.push(`Warning: changed ${minutesAgo < 1 ? "under a minute" : `${Math.round(minutesAgo)} min`} ago; it may be open in another pi window.`);
   }
-  const ok = await ctx.ui.confirm("Load session?", lines.join("\n"));
+  const ok = await ctx.ui.confirm("Load session?", lines.join("\n"), { blockedKind: "question" });
   if (!ok) return;
   if (!ctx.isIdle()) {
     ctx.ui.notify("Wait for the agent to finish before switching session.", "warning");
@@ -151,6 +152,7 @@ async function openInOtherSession(ctx: ExtensionCommandContext, hit: SessionSear
         const switchBranch = await next.ui.confirm(
           "Switch branch?",
           "The message is on another branch of this session. Switch to the newest end of that branch (no summary)?",
+          { blockedKind: "question" },
         );
         if (!switchBranch) return;
         await next.navigateTree(newestLeafUnder(next.sessionManager.getEntries() as unknown as TreeEntry[], entryId), { summarize: false });
@@ -181,12 +183,6 @@ async function runFinder(ctx: ExtensionCommandContext, scope: SessionFinderScope
       })
     : undefined;
 
-  // `blocked` (pi >= 1.6) marks pi as waiting for input; the workspace types may predate it.
-  const customOptions = {
-    overlay: true,
-    overlayOptions: { width: "94%", maxHeight: "92%", anchor: "center" },
-    blocked: { kind: "question", message: "Find in sessions" },
-  } as const;
   const selection = await ctx.ui.custom<SessionFinderSelection | undefined>(
     (tui, theme, keybindings, done) => {
       interactiveTui = tui;
@@ -202,7 +198,11 @@ async function runFinder(ctx: ExtensionCommandContext, scope: SessionFinderScope
         done,
       });
     },
-    customOptions,
+    {
+      overlay: true,
+      overlayOptions: { width: "94%", maxHeight: "92%", anchor: "center" },
+      blocked: { kind: "question", message: "Find in sessions" },
+    },
   );
   if (!selection) return;
 

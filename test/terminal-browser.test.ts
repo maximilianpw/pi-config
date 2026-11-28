@@ -110,6 +110,10 @@ test("secret files are never uploaded or sent as parameters", async () => {
   assert.equal(secretFileArgument(["upload", "@e4", "report.pdf"], "/work/app"), undefined);
   assert.equal(secretFileArgument(["click", "@e12"], "/work/app"), undefined);
   assert.equal(secretFileArgument(["fill", "@e3", ".env"], "/work/app"), undefined);
+  assert.equal(secretFileArgument(["open", ".env"], "/work/app")?.label, ".env files");
+  assert.equal(secretFileArgument(["open", "file:///work/app/.ENV"], "/work/app")?.label, ".env files");
+  assert.equal(secretFileArgument(["open", "localhost:3000"], "/work/app"), undefined);
+  assert.equal(secretFileArgument(["open", "report.html"], "/work/app"), undefined);
 
   const { session, calls } = fakeBrowser(opensKey);
   await session.execute(call(["open", "example.com"]));

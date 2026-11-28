@@ -10,6 +10,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 
+import { githubRepoFromRemoteListing, parseOwnerNameRepo } from "./shared/github-repo.ts";
+
 type RepoResolution = { ok: true; repo: string } | { ok: false; error: string };
 type PullRequestResolution = { ok: true; number: number; repo: string } | { ok: false; error: string };
 
@@ -72,8 +74,6 @@ const DEFAULT_MAX_COMMENTS = 200;
 const MAX_MAX_COMMENTS = 500;
 const MAX_COMMENT_BODY_CHARS = 16 * 1024;
 const MAX_OUTPUT_CHARS = 40 * 1024;
-// Owner and name segments that are only dots would turn `repos/<repo>/...` into a path traversal.
-const GITHUB_REPO_PATTERN = /^(?!\.{1,2}\/)[\w.-]+\/(?!\.{1,2}$)[\w.-]+$/;
 
 const toolSchema = Type.Object({
   prNumber: Type.Optional(Type.Integer({ minimum: 1, description: "Pull request number. If omitted, uses the PR for the current git branch or jj bookmark." })),
@@ -84,21 +84,6 @@ const toolSchema = Type.Object({
 
 type ToolInput = Static<typeof toolSchema>;
 
-export function parseOwnerNameRepo(value: string): string | undefined {
-  const repo = value.trim();
-  return GITHUB_REPO_PATTERN.test(repo) ? repo : undefined;
-}
-
-export function parseGitHubRepo(remoteUrl: string): string | undefined {
-  const sshMatch = remoteUrl.match(/^git@github\.com:([^/]+\/[^/]+?)(?:\.git)?\/?$/);
-  if (sshMatch) return parseOwnerNameRepo(sshMatch[1]);
-
-  const urlMatch = remoteUrl.match(/^(?:https?|ssh):\/\/(?:git@)?github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/?$/);
-  if (urlMatch) return parseOwnerNameRepo(urlMatch[1]);
-
-  return undefined;
-}
-
 async function resolveGitHubRepo(pi: ExtensionAPI, cwd: string, explicitRepo?: string, signal?: AbortSignal): Promise<RepoResolution> {
   if (explicitRepo) {
     const repo = parseOwnerNameRepo(explicitRepo);
@@ -107,24 +92,10 @@ async function resolveGitHubRepo(pi: ExtensionAPI, cwd: string, explicitRepo?: s
       : { ok: false, error: `invalid GitHub repo "${explicitRepo}"; expected owner/name` };
   }
 
-  const gitResult = await pi.exec("git", ["remote", "-v"], { cwd, signal, timeout: 5_000 });
-  if (gitResult.code === 0) {
-    for (const line of gitResult.stdout.split("\n")) {
-      const remoteUrl = line.trim().split(/\s+/)[1];
-      if (!remoteUrl) continue;
-      const repo = parseGitHubRepo(remoteUrl);
-      if (repo) return { ok: true, repo };
-    }
-  }
-
-  const jjResult = await pi.exec("jj", ["git", "remote", "list"], { cwd, signal, timeout: 5_000 });
-  if (jjResult.code === 0) {
-    for (const line of jjResult.stdout.split("\n")) {
-      const remoteUrl = line.trim().split(/\s+/)[1];
-      if (!remoteUrl) continue;
-      const repo = parseGitHubRepo(remoteUrl);
-      if (repo) return { ok: true, repo };
-    }
+  for (const [command, args] of [["git", ["remote", "-v"]], ["jj", ["git", "remote", "list"]]] as const) {
+    const result = await pi.exec(command, [...args], { cwd, signal, timeout: 5_000 });
+    const repo = result.code === 0 ? githubRepoFromRemoteListing(result.stdout) : undefined;
+    if (repo) return { ok: true, repo };
   }
 
   return { ok: false, error: "could not infer a GitHub owner/name repo from git or jj remotes" };

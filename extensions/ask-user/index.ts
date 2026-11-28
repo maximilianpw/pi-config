@@ -5,6 +5,7 @@
  * - Popup UI: arrow keys or number keys to pick, Enter to confirm
  * - "Write my own answer" opens an inline editor (Esc returns to the options)
  * - Esc on the options dismisses the question (the model is told you declined)
+ * - While it waits, pi reports itself blocked on a question (OSC 7501 program status)
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -15,6 +16,7 @@ import {
   matchesKey,
   Text,
   truncateToWidth,
+  wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import {
@@ -70,29 +72,6 @@ interface DisplayOption {
   label: string;
   description?: string;
   isOther?: boolean;
-}
-
-function wrapText(text: string, width: number): string[] {
-  const lines: string[] = [];
-  for (const paragraph of text.split("\n")) {
-    const words = paragraph.split(/\s+/).filter(Boolean);
-    if (words.length === 0) {
-      lines.push("");
-      continue;
-    }
-    let current = "";
-    for (const word of words) {
-      const candidate = current ? `${current} ${word}` : word;
-      if (candidate.length > width && current) {
-        lines.push(current);
-        current = word;
-      } else {
-        current = candidate;
-      }
-    }
-    if (current) lines.push(current);
-  }
-  return lines;
 }
 
 export default function askUser(pi: ExtensionAPI) {
@@ -265,7 +244,7 @@ export default function askUser(pi: ExtensionAPI) {
                 `─${title}${"─".repeat(Math.max(0, width - title.length - 1))}`,
               ),
             );
-            for (const line of wrapText(
+            for (const line of wrapTextWithAnsi(
               params.question,
               Math.max(10, width - 2),
             )) {
@@ -287,7 +266,12 @@ export default function askUser(pi: ExtensionAPI) {
               }
 
               if (opt.description) {
-                add(`      ${theme.fg("muted", opt.description)}`);
+                for (const line of wrapTextWithAnsi(
+                  opt.description,
+                  Math.max(10, width - 6),
+                )) {
+                  add(`      ${theme.fg("muted", line)}`);
+                }
               }
             }
 
@@ -326,21 +310,11 @@ export default function askUser(pi: ExtensionAPI) {
               uiSignal.removeEventListener("abort", cancel);
             },
           };
-        });
+        }, { blocked: { kind: "question", message: params.question } });
 
-      pi.events.emit("ask-user:blocked", {
-        active: true,
-        label: `Question: ${params.question}`,
-      });
-
-      let result: SelectionResult;
-      try {
-        result = await showQuestion(
-          signal ?? new AbortController().signal,
-        );
-      } finally {
-        pi.events.emit("ask-user:blocked", { active: false });
-      }
+      const result = await showQuestion(
+        signal ?? new AbortController().signal,
+      );
 
       if (!result) {
         return reply(buildAskUserResultMessage({ kind: "dismissed" }));

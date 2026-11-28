@@ -149,7 +149,9 @@ export class SessionIndexStore {
   constructor(dbPath: string, sessionsDir: string, onProgress: (progress: IndexProgress) => void) {
     this.sessionsDir = sessionsDir;
     this.onProgress = onProgress;
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    // The index holds the text of every session, so only this user may open it (or its WAL files).
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+    fs.chmodSync(path.dirname(dbPath), 0o700);
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;");
     this.migrate();
