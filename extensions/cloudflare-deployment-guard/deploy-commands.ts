@@ -117,11 +117,11 @@ export function destructiveDeploymentDecision(
 	if (isHelpInvocation(invocation)) return undefined;
 	const positional = deploymentCommandWords(invocation);
 	if (invocation.cli === "alchemy" && positional[0] === "destroy")
-		return denialDecision("Alchemy destroy is destructive and is never authorized by the deployment allowlist.");
+		return denialDecision("Alchemy destroy is destructive and is never allowed by the deployment guard.");
 	if (invocation.cli !== "wrangler" || positional[0] !== "delete") return undefined;
 	const worker = positional[1];
 	return denialDecision(
-		`Wrangler Worker deletion${worker === undefined ? "" : ` for ${JSON.stringify(worker)}`} is destructive and is never authorized by the deployment allowlist.`,
+		`Wrangler Worker deletion${worker === undefined ? "" : ` for ${JSON.stringify(worker)}`} is destructive and is never allowed by the deployment guard.`,
 	);
 }
 
@@ -361,7 +361,7 @@ export function resolveWranglerTarget(
 	if (cliName._tag === "err") return cliName;
 	const worker =
 		cliName.value ?? configuration.value.environmentWorkerNames[environment] ?? configuration.value.topLevelName;
-	return { _tag: "ok", value: { worker, environment } };
+	return { _tag: "ok", value: { worker, environment, location: configPath } };
 }
 
 function readCfPrebuiltWorkerName(cwd: string): Result<string, CloudflareDeploymentBlocked> {
@@ -416,7 +416,7 @@ export function resolveCfTarget(intent: DeploymentInvocation): Result<WorkerDepl
 		);
 	if (positional[0] === "workers" && positional[1] === "deployments" && positional[2] === "create")
 		return blocked(
-			"cf workers deployments create changes Worker traffic directly, but --worker identifies only a script and provides no logical allowlist environment; ask the user to perform this traffic deployment manually.",
+			"cf workers deployments create changes Worker traffic directly, but --worker identifies only a script and provides no logical environment to check against the blocklist; ask the user to perform this traffic deployment manually.",
 		);
 	const mode = oneFlagValue(intent.args, ["--mode", "-m"], "--mode/-m");
 	if (mode._tag === "err") return mode;
@@ -424,7 +424,9 @@ export function resolveCfTarget(intent: DeploymentInvocation): Result<WorkerDepl
 		return blocked("cf deploy requires an explicit --mode/-m because its omitted deployment mode cannot be resolved confidently.");
 	if (hasEnabledBooleanFlag(intent.args, "--prebuilt")) {
 		const worker = readCfPrebuiltWorkerName(intent.cwd);
-		return worker._tag === "err" ? worker : { _tag: "ok", value: { worker: worker.value, environment: mode.value } };
+		return worker._tag === "err"
+			? worker
+			: { _tag: "ok", value: { worker: worker.value, environment: mode.value, location: intent.cwd } };
 	}
 	const project = confirmCfWranglerProject(intent.cwd);
 	if (project._tag === "err") return project;
@@ -436,198 +438,10 @@ export function resolveCfTarget(intent: DeploymentInvocation): Result<WorkerDepl
 	const configuration = loadWranglerConfiguration(configPath);
 	if (configuration._tag === "err") return configuration;
 	const worker = configuration.value.environmentWorkerNames[mode.value] ?? configuration.value.topLevelName;
-	return { _tag: "ok", value: { worker, environment: mode.value } };
+	return { _tag: "ok", value: { worker, environment: mode.value, location: configPath } };
 }
 
-function staticallyReadAlchemyStackName(contents: string): string | undefined {
-	const names: string[] = [];
-	let index = 0;
-	while (index < contents.length) {
-		const character = contents[index];
-		const next = contents[index + 1];
-		if (character === "/" && next === "/") {
-			index = contents.indexOf("\n", index + 2);
-			if (index === -1) break;
-			continue;
-		}
-		if (character === "/" && next === "*") {
-			index = contents.indexOf("*/", index + 2);
-			if (index === -1) return undefined;
-			index += 2;
-			continue;
-		}
-		if (character === '"' || character === "'" || character === "`") {
-			const quote = character;
-			index += 1;
-			while (index < contents.length && contents[index] !== quote) {
-				if (contents[index] === "\\") index += 1;
-				index += 1;
-			}
-			if (index >= contents.length) return undefined;
-			index += 1;
-			continue;
-		}
-		if (contents.startsWith("Alchemy.Stack", index) && !/[A-Za-z0-9_$.]/.test(contents[index - 1] ?? "")) {
-			index += "Alchemy.Stack".length;
-			while (/\s/.test(contents[index] ?? "")) index += 1;
-			if (contents[index] !== "(") continue;
-			index += 1;
-			while (/\s/.test(contents[index] ?? "")) index += 1;
-			const quote = contents[index];
-			if (quote !== '"' && quote !== "'") return undefined;
-			const start = index + 1;
-			index = contents.indexOf(quote, start);
-			if (index === -1) return undefined;
-			const name = contents.slice(start, index);
-			if (!/^[A-Za-z0-9_-]+$/.test(name)) return undefined;
-			index += 1;
-			while (/\s/.test(contents[index] ?? "")) index += 1;
-			if (contents[index] !== "," && contents[index] !== ")") return undefined;
-			names.push(name);
-			continue;
-		}
-		index += 1;
-	}
-	return names.length === 1 ? names[0] : undefined;
-}
-
-function escapeRegularExpression(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function resolveRelativeTypeScriptModule(importingPath: string, specifier: string): string | undefined {
-	if (!specifier.startsWith(".")) return undefined;
-	const unresolved = resolve(dirname(importingPath), specifier);
-	const candidates = /\.[cm]?[jt]sx?$/.test(unresolved)
-		? [unresolved]
-		: [`${unresolved}.ts`, `${unresolved}.mts`, `${unresolved}.js`, `${unresolved}.mjs`, join(unresolved, "index.ts")];
-	const existing = candidates.filter((candidate) => existsSync(candidate));
-	return existing.length === 1 ? existing[0] : undefined;
-}
-
-function findNamedTypeScriptImport(
-	contents: string,
-	localName: string,
-): { readonly importedName: string; readonly specifier: string } | undefined {
-	const matches: Array<{ readonly importedName: string; readonly specifier: string }> = [];
-	for (const match of contents.matchAll(/\bimport\s*\{([^}]*)\}\s*from\s*["']([^"']+)["']/g)) {
-		const imports = match[1];
-		const specifier = match[2];
-		if (imports === undefined || specifier === undefined) continue;
-		for (const entry of imports.split(",")) {
-			const imported = entry.trim().replace(/^type\s+/, "");
-			const names = imported.split(/\s+as\s+/);
-			const importedName = names[0];
-			const importedLocalName = names[1] ?? importedName;
-			if (importedName !== undefined && importedLocalName === localName) matches.push({ importedName, specifier });
-		}
-	}
-	return matches.length === 1 ? matches[0] : undefined;
-}
-
-function staticallyReadExportedStringConstant(
-	modulePath: string,
-	constantName: string,
-	visitedPaths: ReadonlySet<string>,
-): string | undefined {
-	if (visitedPaths.has(modulePath) || visitedPaths.size >= 8) return undefined;
-	let contents: string;
-	try {
-		contents = readFileSync(modulePath, "utf8");
-	} catch {
-		return undefined;
-	}
-	const constantPattern = new RegExp(
-		`\\bexport\\s+const\\s+${escapeRegularExpression(constantName)}(?:\\s*:[^=;]+)?\\s*=\\s*(["'])([A-Za-z0-9_-]+)\\1`,
-		"g",
-	);
-	const constants = [...contents.matchAll(constantPattern)];
-	if (constants.length === 1) return constants[0]?.[2];
-	if (constants.length > 1) return undefined;
-	const imported = findNamedTypeScriptImport(contents, constantName);
-	if (imported === undefined) return undefined;
-	const importedPath = resolveRelativeTypeScriptModule(modulePath, imported.specifier);
-	return importedPath === undefined
-		? undefined
-		: staticallyReadExportedStringConstant(importedPath, imported.importedName, new Set([...visitedPaths, modulePath]));
-}
-
-/**
- * Reads the Stack name of `export default Handle.make(...)`, or of `export default Value;` where `Value` is
- * imported from a module that declares `export const Value = Handle.make(...)`.
- */
-function staticallyReadTypedAlchemyStackName(projectPath: string, contents: string, depth = 0): string | undefined {
-	const defaultStackHandles = [...contents.matchAll(/\bexport\s+default\s+([A-Za-z_$][A-Za-z0-9_$]*)\.make\s*\(/g)];
-	if (defaultStackHandles.length === 1) {
-		const stackHandleName = defaultStackHandles[0]?.[1];
-		return stackHandleName === undefined ? undefined : readStackHandleName(projectPath, contents, stackHandleName);
-	}
-	if (depth > 0) return undefined;
-	const defaultValues = [...contents.matchAll(/\bexport\s+default\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*;/g)];
-	if (defaultValues.length !== 1) return undefined;
-	const valueName = defaultValues[0]?.[1];
-	if (valueName === undefined) return undefined;
-	const valueImport = findNamedTypeScriptImport(contents, valueName);
-	if (valueImport === undefined) return undefined;
-	const valuePath = resolveRelativeTypeScriptModule(projectPath, valueImport.specifier);
-	if (valuePath === undefined) return undefined;
-	let valueContents: string;
-	try {
-		valueContents = readFileSync(valuePath, "utf8");
-	} catch {
-		return undefined;
-	}
-	const handles = [
-		...valueContents.matchAll(
-			new RegExp(
-				`\\bexport\\s+const\\s+${escapeRegularExpression(valueImport.importedName)}(?:\\s*:[^=;]+)?\\s*=\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\.make\\s*\\(`,
-				"g",
-			),
-		),
-	];
-	if (handles.length !== 1) return undefined;
-	const stackHandleName = handles[0]?.[1];
-	return stackHandleName === undefined ? undefined : readStackHandleName(valuePath, valueContents, stackHandleName);
-}
-
-function readStackHandleName(modulePath: string, contents: string, stackHandleName: string): string | undefined {
-	const projectPath = modulePath;
-	const stackHandleImport = findNamedTypeScriptImport(contents, stackHandleName);
-	if (stackHandleImport === undefined) return undefined;
-	const stackHandlePath = resolveRelativeTypeScriptModule(projectPath, stackHandleImport.specifier);
-	if (stackHandlePath === undefined) return undefined;
-	let stackHandleContents: string;
-	try {
-		stackHandleContents = readFileSync(stackHandlePath, "utf8");
-	} catch {
-		return undefined;
-	}
-	const stackArgumentPattern = new RegExp(
-		`\\bexport\\s+class\\s+${escapeRegularExpression(stackHandleImport.importedName)}\\s+extends\\s+Alchemy\\.Stack(?:\\s*<[\\s\\S]*?>)?\\s*\\(\\s*\\)\\s*\\(\\s*([A-Za-z_$][A-Za-z0-9_$]*|["'][A-Za-z0-9_-]+["'])`,
-		"g",
-	);
-	const stackArguments = [...stackHandleContents.matchAll(stackArgumentPattern)];
-	if (stackArguments.length !== 1) return undefined;
-	const stackArgument = stackArguments[0]?.[1];
-	if (stackArgument === undefined) return undefined;
-	if (stackArgument.startsWith('"') || stackArgument.startsWith("'")) return stackArgument.slice(1, -1);
-	return staticallyReadExportedStringConstant(stackHandlePath, stackArgument, new Set());
-}
-
-function resolveAlchemyStackName(projectPath: string): Result<string | undefined, CloudflareDeploymentBlocked> {
-	let contents: string;
-	try {
-		contents = readFileSync(projectPath, "utf8");
-	} catch (cause) {
-		return blocked(`project resolution cannot read Alchemy entrypoint ${projectPath}: ${errorMessage(cause)}.`);
-	}
-	return {
-		_tag: "ok",
-		value: staticallyReadAlchemyStackName(contents) ?? staticallyReadTypedAlchemyStackName(projectPath, contents),
-	};
-}
-
-/** Resolves the canonical Alchemy entrypoint, stage, and stack an Alchemy deployment targets. */
+/** Resolves the canonical Alchemy entrypoint and stage an Alchemy deployment targets. */
 export function resolveAlchemyTarget(
 	intent: DeploymentInvocation,
 ): Result<AlchemyDeploymentTarget, CloudflareDeploymentBlocked> {
@@ -656,8 +470,7 @@ export function resolveAlchemyTarget(
 	} catch (cause) {
 		return blocked(`project resolution cannot canonicalize ${JSON.stringify(projectCandidate)}: ${errorMessage(cause)}.`);
 	}
-	const stack = resolveAlchemyStackName(project);
-	return stack._tag === "err" ? stack : { _tag: "ok", value: { project, stage, stack: stack.value } };
+	return { _tag: "ok", value: { project, stage } };
 }
 
 const NODE_LIKE_RUNTIMES = new Set(["node", "tsx", "bun", "deno"]);

@@ -28,9 +28,8 @@ import { type PackageScriptCache, parsePackageTask, resolvePackageTaskCommands }
 import {
 	type CloudflareDeploymentPolicy,
 	type RepositoryIdentityCache,
-	alchemyPolicyDecision,
-	isAllowlistedRepositoryWorkingDirectory,
-	workerPolicyDecision,
+	blocklistCannotApply,
+	deploymentPolicyDecision,
 } from "./policy.ts";
 import {
 	type ShellState,
@@ -56,8 +55,6 @@ export type DeploymentEvaluationOptions = {
 	readonly policy: CloudflareDeploymentPolicy;
 	/** Ambient `CLOUDFLARE_ENV`/`STAGE` the agent's shell inherits. */
 	readonly environmentVariables?: Readonly<Record<string, string>>;
-	/** Exempt repositories holding allowlisted Alchemy projects (default true); false is for measurement. */
-	readonly repositoryExemption?: boolean;
 };
 
 /** File-system caches shared across evaluations by one extension instance. */
@@ -77,8 +74,8 @@ type EvaluationContext = {
 	readonly activeScripts: ReadonlySet<string>;
 	/** Shared by nested evaluations: set when any deployment (including a dry run) was recognized. */
 	readonly progress: { sawDeployment: boolean };
-	/** In an exempt repository only Wrangler deletion and Alchemy destroy are still blocked. */
-	readonly destructiveOnly: boolean;
+	/** Shared by nested evaluations: uncertain decisions already judged where they arose. */
+	readonly judgedUncertain: WeakSet<CloudflareDeploymentDecision>;
 };
 
 /** Evaluates recognized Wrangler, cf, and Alchemy deployments in a bash command against the policy. */
@@ -87,23 +84,18 @@ export function evaluateCloudflareDeploymentCommand(
 	options: DeploymentEvaluationOptions,
 	cache: DeploymentEvaluationCache = createDeploymentEvaluationCache(),
 ): CloudflareDeploymentDecision {
-	const exempt =
-		options.repositoryExemption !== false &&
-		isAllowlistedRepositoryWorkingDirectory(options.cwd, options.policy, cache.repositories);
 	const context: EvaluationContext = {
 		policy: options.policy,
 		cache,
 		depth: 0,
 		activeScripts: new Set(),
 		progress: { sawDeployment: false },
-		destructiveOnly: exempt,
+		judgedUncertain: new WeakSet(),
 	};
 	const decision = evaluateShellSource(command, createShellState(options.cwd, options.environmentVariables), context);
 	if (decision !== undefined) return decision;
-	if (exempt)
-		return { _tag: "allow", reason: "Cloudflare deployment guard exempted this canonical allowlisted repository." };
 	return context.progress.sawDeployment
-		? { _tag: "allow", reason: "Only dry-run or allowlisted Cloudflare deployments were found." }
+		? { _tag: "allow", reason: "Only dry-run or non-blocklisted Cloudflare deployments were found." }
 		: { _tag: "unrelated" };
 }
 
@@ -115,9 +107,34 @@ function evaluateShellSource(
 	const parsed = parseShellScript(source);
 	if (parsed._tag === "err")
 		return mentionsCloudflareDeploymentText(source)
-			? uncertainDecision(`the shell command around a deployment could not be parsed (${parsed.message}).`)
+			? relaxUncertain(
+					uncertainDecision(`the shell command around a deployment could not be parsed (${parsed.message}).`),
+					state.cwd,
+					context,
+				)
 			: undefined;
-	return walkShellProgram(parsed, state, (command, commandState) => evaluateSimpleCommand(command, commandState, context));
+	return walkShellProgram(parsed, state, (command, commandState) =>
+		relaxUncertain(evaluateSimpleCommand(command, commandState, context), commandState.cwd, context),
+	);
+}
+
+/**
+ * Allows a deployment the guard cannot resolve when no blocklist entry can apply where it runs. Each
+ * decision is judged once, at the innermost command that produced it, so an enclosing command running
+ * in another directory cannot relax it.
+ */
+function relaxUncertain(
+	decision: CloudflareDeploymentDecision | undefined,
+	cwd: string,
+	context: EvaluationContext,
+): CloudflareDeploymentDecision | undefined {
+	if (decision?._tag !== "block" || !decision.confirmable || context.judgedUncertain.has(decision)) return decision;
+	if (blocklistCannotApply(cwd, context.policy, context.cache.repositories)) {
+		context.progress.sawDeployment = true;
+		return undefined;
+	}
+	context.judgedUncertain.add(decision);
+	return decision;
 }
 
 type UnwrappedCommand = {
@@ -265,23 +282,8 @@ function evaluateSimpleCommand(
 
 	const environment = commandEnvironment(state, command, unwrapped);
 	const nested = nestedShellScript(words, command.standardInput, command.source);
-	if (nested !== undefined) {
-		if (context.destructiveOnly && nested.kind !== "source") return undefined;
+	if (nested !== undefined)
 		return evaluateNestedShell(nested, executableName(nameWord.value), state, environment, context);
-	}
-	if (context.destructiveOnly) {
-		const cli = findDeploymentCli(words);
-		if (cli === undefined) return undefined;
-		const args = words.slice(cli.argumentIndex).map((word) => word.value ?? DYNAMIC_MARKER);
-		return destructiveDeploymentDecision({
-			cli: cli.cli,
-			args,
-			dynamicArguments: [],
-			environmentVariables: {},
-			dynamicEnvironmentNames: new Set(),
-			cwd: state.cwd,
-		});
-	}
 
 	const nodeScript = findStaticNodeDeploymentScript(words, state.cwd);
 	if (nodeScript !== undefined)
@@ -356,15 +358,14 @@ function evaluateDeploymentInvocation(
 	if (intent.dryRun) return undefined;
 	if (state.cwdProblem !== undefined)
 		return uncertainDecision(`project resolution cannot determine the working directory: ${state.cwdProblem}.`);
-	if (intent.cli === "alchemy") {
-		const target = resolveAlchemyTarget(intent);
-		if (target._tag === "err") return blockDecision(target.error);
-		const decision = alchemyPolicyDecision(target.value, context.policy, context.cache.repositories);
-		return decision._tag === "block" ? decision : undefined;
-	}
-	const target = intent.cli === "wrangler" ? resolveWranglerTarget(intent) : resolveCfTarget(intent);
+	const target =
+		intent.cli === "alchemy"
+			? resolveAlchemyTarget(intent)
+			: intent.cli === "wrangler"
+				? resolveWranglerTarget(intent)
+				: resolveCfTarget(intent);
 	if (target._tag === "err") return blockDecision(target.error);
-	const decision = workerPolicyDecision(target.value, context.policy);
+	const decision = deploymentPolicyDecision(target.value, state.cwd, context.policy, context.cache.repositories);
 	return decision._tag === "block" ? decision : undefined;
 }
 

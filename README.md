@@ -7,9 +7,9 @@ Agent policy lives in `~/nix-config` at `users/maxpw/files/editable/agents/share
 ## Layout
 
 - `models.json` — custom model providers
-- `cloudflare-deployment-allowlist.json` — human-owned deployment policy; empty maps deny all deployments
+- `cloudflare-deployment-blocklist.json` — human-owned deployment policy; agents may deploy anything it does not list
 - `extensions/` — global Pi extensions; each package or `.ts` file is the source of truth for the commands and tools it registers
-  - `cloudflare-deployment-guard/` holds agent deployments of Workers and Alchemy stacks to the allowlist above. It is ported from [dmmulroy/.dotfiles](https://github.com/dmmulroy/.dotfiles); its README lists the local adaptations to keep when syncing.
+  - `cloudflare-deployment-guard/` blocks agent deployments of the Workers and project paths on the blocklist above, plus every Worker deletion and Alchemy destroy. It is ported from [dmmulroy/.dotfiles](https://github.com/dmmulroy/.dotfiles); its README lists the local adaptations to keep when syncing.
   - `terminal-browser.ts` registers the `browser` tool, which drives `terminal-browser` in a pane beside the conversation through agent-browser commands. Each session opens and keeps its own browser, gets screenshots back as images, and clears the agent-control indicator when the run settles. It refuses to upload `.env` or `auth.json`, and asks before WebMCP page tools that are not declared read-only. It needs `terminal-browser` on `PATH` and a terminal that can split panes, such as Rex.
   - `continue-after-compaction.ts` steers the agent, after each automatic compaction, to re-read the session file around the cut and continue. A manual `/compact` at rest waits for you.
   - `session-finder/` adds `/find` (this session) and `/find-all` (every session, SQLite full-text index under `~/.pi/agent/cache/`).

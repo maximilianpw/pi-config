@@ -7,7 +7,7 @@ export type Result<T, E> =
 /**
  * A deployment-guard error suitable for a Pi BLOCKED reason. `confirmable` errors mean the guard could not
  * resolve something (a dynamic argument, an unreadable script) and the user may approve the command once;
- * the rest are definite denials (an unlisted Worker, a destroy) that only a policy edit can lift.
+ * the rest are definite denials (a blocklisted Worker, a destroy) that the agent cannot lift.
  */
 export class CloudflareDeploymentBlocked extends Error {
 	/** Stable error discriminator for Cloudflare deployment guard decisions. */
@@ -22,7 +22,7 @@ export class CloudflareDeploymentBlocked extends Error {
 	}
 }
 
-/** Observable decision for one agent bash command under the global deployment allowlist. */
+/** Observable decision for one agent bash command under the global deployment blocklist. */
 export type CloudflareDeploymentDecision =
 	| { readonly _tag: "allow"; readonly reason: string }
 	| { readonly _tag: "block"; readonly reason: string; readonly confirmable: boolean }
@@ -33,7 +33,7 @@ export function blocked<T>(detail: string): Result<T, CloudflareDeploymentBlocke
 	return { _tag: "err", error: new CloudflareDeploymentBlocked(detail) };
 }
 
-/** A definite denial that only a policy edit outside the agent session can lift. */
+/** A definite denial that the agent cannot lift (a blocklisted target, a destroy, a policy write). */
 export function denied<T>(detail: string): Result<T, CloudflareDeploymentBlocked> {
 	return { _tag: "err", error: new CloudflareDeploymentBlocked(detail, false) };
 }

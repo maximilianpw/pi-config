@@ -11,6 +11,7 @@ import test from "node:test";
 
 import { evaluateCloudflareDeploymentCommand } from "../evaluate.ts";
 import {
+	BLOCK_ALL_DEPLOYMENT_POLICY,
 	POLICY_FILE_NAME,
 	POLICY_FILE_PATH,
 	findsCloudflarePolicyMutation,
@@ -24,7 +25,8 @@ function policy(input: unknown): CloudflareDeploymentPolicy {
 	return parsed.value;
 }
 
-const EMPTY_POLICY = policy({ version: 2, workers: {}, alchemy: [] });
+/** Blocks every deployment and never relaxes uncertainty, so these cases measure the parser itself. */
+const STRICT_POLICY = BLOCK_ALL_DEPLOYMENT_POLICY;
 
 /** A repository named like the audited ones (`cf-*`) with a Wrangler Worker and a `deploy-*.sh` script. */
 function makeProject(): string {
@@ -54,11 +56,11 @@ function makeProject(): string {
 	return root;
 }
 
-function decide(command: string, cwd: string, deploymentPolicy = EMPTY_POLICY) {
+function decide(command: string, cwd: string, deploymentPolicy = STRICT_POLICY) {
 	return evaluateCloudflareDeploymentCommand(command, { cwd, policy: deploymentPolicy });
 }
 
-function assertNotBlocked(commands: readonly string[], cwd: string, deploymentPolicy = EMPTY_POLICY): void {
+function assertNotBlocked(commands: readonly string[], cwd: string, deploymentPolicy = STRICT_POLICY): void {
 	for (const command of commands) {
 		const decision = decide(command, cwd, deploymentPolicy);
 		assert.notEqual(decision._tag, "block", `${command}\n=> ${"reason" in decision ? decision.reason : ""}`);
@@ -135,8 +137,8 @@ test("cd expands ~ and $HOME, and cd ...; is tracked like cd ... &&", () => {
 	process.env.HOME = home;
 	try {
 		assertNotBlocked(["cd ~/Code/app; npm run check 2>&1 | tail -15", "cd $HOME/Code/app && npm run check"], "/");
-		const allowed = policy({ version: 2, workers: { "home-app": ["default"] }, alchemy: [] });
-		assert.equal(decide("cd ~/Code/app; npm run deploy", "/", allowed)._tag, "allow");
+		const nothingBlocked = policy({ version: 1 });
+		assert.equal(decide("cd ~/Code/app; npm run deploy", "/", nothingBlocked)._tag, "allow");
 		assert.equal(decide("cd ~/Code/app; npm run deploy", "/")._tag, "block");
 	} finally {
 		process.env.HOME = previousHome;
@@ -160,9 +162,9 @@ test("help, version, and dry runs never block, whatever pipes and redirections s
 	);
 });
 
-test("allowlisted deployments pass with pipes, redirections, || and later status checks", () => {
+test("non-blocklisted deployments pass with pipes, redirections, || and later status checks", () => {
 	const cwd = makeProject();
-	const allowed = policy({ version: 2, workers: { "example-api": ["default"] }, alchemy: [] });
+	const allowed = policy({ version: 1, workers: [{ name: "other-api" }] });
 	for (const command of [
 		"wrangler deploy 2>&1 | tee /tmp/deploy.log",
 		"npm run deploy > /tmp/deploy.log 2>&1; echo \"EXIT: $?\"; tail -40 /tmp/deploy.log",
@@ -176,7 +178,7 @@ test("reading the global policy is not a mutation", () => {
 	const cwd = process.cwd();
 	for (const command of [
 		`cat ${POLICY_FILE_PATH}`,
-		`jq -r '.alchemy[] | .stack' ~/.pi/agent/${POLICY_FILE_NAME}`,
+		`jq -r '.paths[] | .path' ~/.pi/agent/${POLICY_FILE_NAME}`,
 		`find .. "$HOME" -maxdepth 3 -name ${POLICY_FILE_NAME} -print 2>/dev/null | head -20`,
 		`git log --oneline --all -- agent/${POLICY_FILE_NAME} | head -20`,
 		`git -C ~/.dotfiles status --short -- home/.pi/agent/${POLICY_FILE_NAME}`,
@@ -200,20 +202,12 @@ test("reading the global policy is not a mutation", () => {
 		assert.equal(findsCloudflarePolicyMutation(command, cwd), true, command);
 });
 
-test("a stale Alchemy entry is skipped instead of invalidating the whole policy", () => {
+test("a blocked path that does not exist is valid and blocks nothing else", () => {
 	const project = realpathSync(mkdtempSync(join(tmpdir(), "alchemy-project-")));
 	writeFileSync(join(project, "alchemy.run.ts"), 'export default Alchemy.Stack("Live", {}, Effect.void);\n');
-	const parsed = parseCloudflareDeploymentPolicy({
-		version: 2,
-		workers: {},
-		alchemy: [
-			{ project: "/nonexistent/removed/alchemy.run.ts", stages: ["prod"] },
-			{ project: join(project, "alchemy.run.ts"), stages: ["prod"], stack: "Live" },
-		],
-	});
+	const parsed = parseCloudflareDeploymentPolicy({ version: 1, paths: [{ path: "/nonexistent/removed" }] });
 	assert.equal(parsed._tag, "ok");
 	if (parsed._tag !== "ok") return;
-	assert.equal(parsed.value.ignoredEntries?.length, 1);
 	assert.equal(decide("alchemy deploy --stage prod", project, parsed.value)._tag, "allow");
 });
 
@@ -231,20 +225,17 @@ test("Alchemy projects match their policy entry from any worktree of the same re
 	git("add", ".");
 	git("-c", "user.email=guard@example.com", "-c", "user.name=guard", "commit", "-qm", "init");
 	git("worktree", "add", "-q", worktree);
-	const allowed = policy({
-		version: 2,
-		workers: {},
-		alchemy: [{ project: join(main, "infra", "alchemy.run.ts"), stages: ["production"], stack: "Infra" }],
-	});
-	const strict = (command: string, cwd: string) =>
-		evaluateCloudflareDeploymentCommand(command, { cwd, policy: allowed, repositoryExemption: false });
-	assert.equal(strict("alchemy deploy --stage production", join(worktree, "infra"))._tag, "allow");
-	assert.equal(strict("alchemy deploy --stage staging", join(worktree, "infra"))._tag, "block");
-	// The worktree is exempt like its repository, but destroy is never exempt.
-	assert.equal(decide("pnpm test:e2e", join(worktree, "infra"), allowed)._tag, "allow");
-	const destroy = decide("pnpm exec alchemy destroy --stage production --dry-run", join(worktree, "infra"), allowed);
-	assert.equal(destroy._tag, "block");
-	if (destroy._tag === "block") assert.equal(destroy.confirmable, false);
+	const blocked = policy({ version: 1, paths: [{ path: join(main, "infra"), stages: ["production"] }] });
+	const production = decide("alchemy deploy --stage production", join(worktree, "infra"), blocked);
+	assert.equal(production._tag, "block");
+	if (production._tag === "block") assert.equal(production.confirmable, false);
+	assert.equal(decide("alchemy deploy --stage staging", join(worktree, "infra"), blocked)._tag, "allow");
+	// The blocklist can apply to the worktree, so unresolvable deployments there still ask.
+	const unresolved = decide("alchemy deploy", join(worktree, "infra"), blocked);
+	assert.equal(unresolved._tag, "block");
+	if (unresolved._tag === "block") assert.equal(unresolved.confirmable, true);
+	const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), "alchemy-elsewhere-")));
+	assert.notEqual(decide("alchemy deploy", elsewhere, blocked)._tag, "block");
 });
 
 test("definite denials are final; unresolved commands are confirmable", () => {
@@ -275,7 +266,7 @@ test("definite denials are final; unresolved commands are confirmable", () => {
 
 test("variables assigned in the command resolve, and nested shells are evaluated, not refused", () => {
 	const cwd = makeProject();
-	const allowed = policy({ version: 2, workers: { "example-api": ["default", "staging"] }, alchemy: [] });
+	const allowed = policy({ version: 1, workers: [{ name: "other-api" }] });
 	writeFileSync(join(cwd, "wrangler.jsonc"), '{ "name": "example-api", "env": { "staging": {} } }');
 	for (const command of [
 		"ENVIRONMENT=staging; wrangler deploy --env $ENVIRONMENT",
@@ -286,5 +277,5 @@ test("variables assigned in the command resolve, and nested shells are evaluated
 		assert.equal(decide(command, cwd, allowed)._tag, "allow", command);
 	const denied = decide("CMD='wrangler deploy --name other-api'; bash -c \"$CMD\"", cwd, allowed);
 	assert.equal(denied._tag, "block");
-	if (denied._tag === "block") assert.match(denied.reason, /unknown Worker application "other-api"/);
+	if (denied._tag === "block") assert.match(denied.reason, /Worker "other-api".*blocklisted/);
 });

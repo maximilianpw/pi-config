@@ -1,6 +1,6 @@
 /**
- * The global Cloudflare deployment policy (`agent/cloudflare-deployment-allowlist.json`): parsing,
- * authorization of resolved targets, repository identity for worktrees, and detection of agent writes.
+ * The global Cloudflare deployment blocklist (`agent/cloudflare-deployment-blocklist.json`): parsing,
+ * decisions for resolved targets, repository identity for worktrees, and detection of agent writes.
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -26,146 +26,146 @@ import {
 	walkShellProgram,
 } from "../shared/shell-ast.ts";
 
-export const POLICY_FILE_NAME = "cloudflare-deployment-allowlist.json";
-/** `agent/cloudflare-deployment-allowlist.json`, next to `agent/extensions/`. */
+export const POLICY_FILE_NAME = "cloudflare-deployment-blocklist.json";
+/** `agent/cloudflare-deployment-blocklist.json`, next to `agent/extensions/`. */
 export const POLICY_FILE_PATH = fileURLToPath(new URL(`../../${POLICY_FILE_NAME}`, import.meta.url));
 
-/** One canonical Alchemy stack entrypoint and its explicitly allowed logical stages. */
-export type AlchemyDeploymentPolicyEntry = {
-	readonly project: string;
-	readonly stages: ReadonlySet<string>;
-	readonly stack?: string;
+/**
+ * Alchemy stages or Wrangler/cf environments an entry blocks (`default` is Wrangler's top-level
+ * environment). `undefined` blocks every stage.
+ */
+export type BlockedStages = ReadonlySet<string> | undefined;
+
+/** Blocks deployments of projects inside a directory tree (or the same tree in another worktree). */
+export type BlockedPathEntry = {
+	readonly path: string;
+	readonly stages: BlockedStages;
 };
 
-/** Versioned Cloudflare deployment policy; version 1 remains valid for Wrangler/cf only. */
-export type CloudflareDeploymentPolicy =
-	| {
-			readonly version: 1;
-			readonly workers: Readonly<Record<string, ReadonlySet<string>>>;
-			readonly ignoredEntries?: readonly string[];
-	  }
-	| {
-			readonly version: 2;
-			readonly workers: Readonly<Record<string, ReadonlySet<string>>>;
-			readonly alchemy: readonly AlchemyDeploymentPolicyEntry[];
-			/** Entries skipped because their project no longer exists; each skip denies only that project. */
-			readonly ignoredEntries?: readonly string[];
-	  };
+/** Blocks deployments of a Worker by its Cloudflare name, wherever it is deployed from. */
+export type BlockedWorkerEntry = {
+	readonly name: string;
+	readonly stages: BlockedStages;
+};
 
-/** A policy that authorizes nothing, used to decide cheaply whether the real policy is needed. */
-export const DENY_ALL_DEPLOYMENT_POLICY: CloudflareDeploymentPolicy = {
-	version: 2,
-	workers: {},
-	alchemy: [],
+/** The global blocklist: every deployment not matching an entry is allowed. */
+export type CloudflareDeploymentPolicy = {
+	readonly paths: readonly BlockedPathEntry[];
+	readonly workers: readonly BlockedWorkerEntry[];
+};
+
+/** A policy that blocks every deployment, used to decide cheaply whether the real policy is needed. */
+export const BLOCK_ALL_DEPLOYMENT_POLICY: CloudflareDeploymentPolicy = {
+	paths: [{ path: "/", stages: undefined }],
+	workers: [],
 };
 
 export type WorkerDeploymentTarget = {
 	readonly worker: string;
 	readonly environment: string;
+	/** The Wrangler config (or cf Build Output) the Worker is deployed from. */
+	readonly location: string;
 };
 
 export type AlchemyDeploymentTarget = {
 	readonly project: string;
 	readonly stage: string;
-	readonly stack: string | undefined;
 };
 
-function parseExactNames(
-	input: unknown,
-	label: string,
-): Result<ReadonlySet<string>, CloudflareDeploymentBlocked> {
-	if (
-		!Array.isArray(input) ||
-		input.length === 0 ||
-		input.some((value) => typeof value !== "string" || value.length === 0 || value.trim() !== value)
-	)
-		return blocked(`invalid ${POLICY_FILE_NAME} ${label}; use a non-empty array of exact names.`);
+const POLICY_KEYS = new Set(["version", "paths", "workers"]);
+const PATH_ENTRY_KEYS = new Set(["path", "stages"]);
+const WORKER_ENTRY_KEYS = new Set(["name", "stages"]);
+
+function isExactName(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.trim() === value;
+}
+
+function unknownKey(input: Record<string, unknown>, allowed: ReadonlySet<string>): string | undefined {
+	return Object.keys(input).find((key) => !allowed.has(key));
+}
+
+function parseStages(input: unknown, where: string): Result<BlockedStages, CloudflareDeploymentBlocked> {
+	if (input === undefined) return { _tag: "ok", value: undefined };
+	if (!Array.isArray(input) || input.length === 0 || !input.every(isExactName))
+		return blocked(
+			`invalid ${POLICY_FILE_NAME} entry ${where}; stages must be a non-empty array of exact names, or omitted to block every stage.`,
+		);
 	return { _tag: "ok", value: new Set(input) };
 }
 
-function parseWorkerPolicy(
+function parseEntries<T>(
 	input: unknown,
-): Result<Readonly<Record<string, ReadonlySet<string>>>, CloudflareDeploymentBlocked> {
-	if (!isStringRecord(input)) return blocked(`invalid ${POLICY_FILE_NAME} workers object.`);
-	const workers: Record<string, ReadonlySet<string>> = {};
-	for (const [worker, environments] of Object.entries(input)) {
-		if (worker.length === 0 || worker.trim() !== worker)
-			return blocked(`invalid ${POLICY_FILE_NAME} Worker name ${JSON.stringify(worker)}.`);
-		const parsed = parseExactNames(environments, `entry for ${JSON.stringify(worker)}`);
+	label: string,
+	allowedKeys: ReadonlySet<string>,
+	parseEntry: (entry: Record<string, unknown>, where: string) => Result<T, CloudflareDeploymentBlocked>,
+): Result<readonly T[], CloudflareDeploymentBlocked> {
+	if (input === undefined) return { _tag: "ok", value: [] };
+	if (!Array.isArray(input)) return blocked(`invalid ${POLICY_FILE_NAME}; "${label}" must be an array.`);
+	const entries: T[] = [];
+	for (const [index, entry] of input.entries()) {
+		const where = `${label}[${index}]`;
+		if (!isStringRecord(entry)) return blocked(`invalid ${POLICY_FILE_NAME} entry ${where}; expected an object.`);
+		const extra = unknownKey(entry, allowedKeys);
+		if (extra !== undefined)
+			return blocked(`invalid ${POLICY_FILE_NAME} entry ${where}; unknown key ${JSON.stringify(extra)}.`);
+		const parsed = parseEntry(entry, where);
 		if (parsed._tag === "err") return parsed;
-		workers[worker] = parsed.value;
+		entries.push(parsed.value);
 	}
-	return { _tag: "ok", value: workers };
+	return { _tag: "ok", value: entries };
 }
 
-/**
- * Parses the versioned global policy. Malformed shapes are errors; an Alchemy entry whose project path no
- * longer exists is skipped and reported in `ignoredEntries`, so one stale entry cannot block every deploy.
- */
+/** Parses the versioned global blocklist. Malformed shapes and unknown keys are errors. */
 export function parseCloudflareDeploymentPolicy(
 	input: unknown,
 	homeDirectory = homedir(),
 ): Result<CloudflareDeploymentPolicy, CloudflareDeploymentBlocked> {
-	if (!isStringRecord(input) || (input.version !== 1 && input.version !== 2))
-		return blocked(
-			`invalid ${POLICY_FILE_NAME}; expected version 1 workers or version 2 workers plus Alchemy projects.`,
-		);
-	const workers = parseWorkerPolicy(input.workers);
-	if (workers._tag === "err") return workers;
-	if (input.version === 1) return { _tag: "ok", value: { version: 1, workers: workers.value } };
-	if (!Array.isArray(input.alchemy))
-		return blocked(`invalid ${POLICY_FILE_NAME}; version 2 requires an "alchemy" array.`);
+	if (!isStringRecord(input) || input.version !== 1)
+		return blocked(`invalid ${POLICY_FILE_NAME}; expected version 1 with "paths" and "workers" arrays.`);
+	const extra = unknownKey(input, POLICY_KEYS);
+	if (extra !== undefined) return blocked(`invalid ${POLICY_FILE_NAME}; unknown key ${JSON.stringify(extra)}.`);
 
-	const alchemy: AlchemyDeploymentPolicyEntry[] = [];
-	const ignoredEntries: string[] = [];
-	const projects = new Set<string>();
-	for (const [index, entry] of input.alchemy.entries()) {
-		const projectPath =
-			isStringRecord(entry) && typeof entry.project === "string"
-				? expandHomeProjectPath(entry.project, homeDirectory)
-				: undefined;
-		if (
-			!isStringRecord(entry) ||
-			projectPath === undefined ||
-			(entry.stack !== undefined &&
-				(typeof entry.stack !== "string" || entry.stack.length === 0 || entry.stack.trim() !== entry.stack))
-		)
-			return blocked(
-				`invalid ${POLICY_FILE_NAME} Alchemy entry at index ${index}; project must start with /, ~/, $HOME/, or \${HOME}/.`,
-			);
-		const stages = parseExactNames(entry.stages, `Alchemy stages at index ${index}`);
+	const paths = parseEntries<BlockedPathEntry>(input.paths, "paths", PATH_ENTRY_KEYS, (entry, where) => {
+		const path = typeof entry.path === "string" ? expandHomePath(entry.path, homeDirectory) : undefined;
+		if (path === undefined)
+			return blocked(`invalid ${POLICY_FILE_NAME} entry ${where}; path must start with /, ~/, $HOME/, or \${HOME}/.`);
+		const stages = parseStages(entry.stages, where);
 		if (stages._tag === "err") return stages;
-		let project: string;
-		try {
-			project = realpathSync(projectPath);
-		} catch (cause) {
-			ignoredEntries.push(`Alchemy entry ${index} (${entry.project}): ${errorMessage(cause)}`);
-			continue;
-		}
-		if (projects.has(project))
-			return blocked(
-				`conflicting ${POLICY_FILE_NAME} Alchemy entries for canonical project ${JSON.stringify(project)}.`,
-			);
-		projects.add(project);
-		alchemy.push({
-			project,
-			stages: stages.value,
-			...(typeof entry.stack === "string" ? { stack: entry.stack } : {}),
-		});
-	}
-	return { _tag: "ok", value: { version: 2, workers: workers.value, alchemy, ignoredEntries } };
+		return { _tag: "ok", value: { path: canonicalPath(path), stages: stages.value } };
+	});
+	if (paths._tag === "err") return paths;
+
+	const workers = parseEntries<BlockedWorkerEntry>(input.workers, "workers", WORKER_ENTRY_KEYS, (entry, where) => {
+		if (!isExactName(entry.name))
+			return blocked(`invalid ${POLICY_FILE_NAME} entry ${where}; name must be the exact Worker name.`);
+		const stages = parseStages(entry.stages, where);
+		if (stages._tag === "err") return stages;
+		return { _tag: "ok", value: { name: entry.name, stages: stages.value } };
+	});
+	if (workers._tag === "err") return workers;
+
+	return { _tag: "ok", value: { paths: paths.value, workers: workers.value } };
 }
 
 /**
- * Local adaptation: the policy is committed to a public repository, so project paths may be written
- * relative to the home directory instead of hardcoding it.
+ * Local adaptation: the policy is committed to a public repository, so paths may be written relative to
+ * the home directory instead of hardcoding it.
  */
-function expandHomeProjectPath(project: string, homeDirectory: string): string | undefined {
-	if (isAbsolute(project)) return project;
+function expandHomePath(path: string, homeDirectory: string): string | undefined {
+	if (isAbsolute(path)) return path;
 	for (const prefix of ["~/", "$HOME/", "${HOME}/"] as const) {
-		if (project.startsWith(prefix)) return join(homeDirectory, project.slice(prefix.length));
+		if (path.startsWith(prefix)) return join(homeDirectory, path.slice(prefix.length));
 	}
 	return undefined;
+}
+
+/** Resolves symlinks when the path exists, so a blocked tree matches however it is reached. */
+function canonicalPath(path: string): string {
+	try {
+		return realpathSync(path);
+	} catch {
+		return resolve(path);
+	}
 }
 
 /** Where a path lives in git: the shared repository directory (the same for every worktree) and the root. */
@@ -221,85 +221,87 @@ export function findRepositoryIdentity(
 	return identity;
 }
 
+function isInside(parent: string, child: string): boolean {
+	const [left, right] = CASE_INSENSITIVE_PATHS ? [parent.toLowerCase(), child.toLowerCase()] : [parent, child];
+	const path = relative(left, right);
+	return path === "" || (!path.startsWith("..") && !isAbsolute(path));
+}
+
 /**
- * True when `cwd` is inside a repository (or any worktree of one) that holds an allowlisted Alchemy
- * project. Such repositories are exempt from the guard.
+ * True when `location` lies inside a blocked path, either directly or at the same repository-relative
+ * place in another worktree of the repository holding the blocked path.
  */
-export function isAllowlistedRepositoryWorkingDirectory(
+function isInBlockedPath(blockedPath: string, location: string, cache: RepositoryIdentityCache | undefined): boolean {
+	const canonical = canonicalPath(location);
+	if (isInside(blockedPath, canonical)) return true;
+	const blockedRepository = findRepositoryIdentity(blockedPath, cache);
+	if (blockedRepository === undefined) return false;
+	const targetRepository = findRepositoryIdentity(canonical, cache);
+	return (
+		targetRepository !== undefined &&
+		targetRepository.commonDirectory === blockedRepository.commonDirectory &&
+		isInside(
+			join("/", relative(blockedRepository.root, blockedPath)),
+			join("/", relative(targetRepository.root, canonical)),
+		)
+	);
+}
+
+/**
+ * True when no blocklist entry can apply to deployments run from `cwd`: there are no Worker entries, and
+ * no blocked path overlaps the repository holding `cwd` (any worktree of it), or `cwd` itself outside a
+ * repository. Deployments the guard cannot resolve there are allowed instead of asking.
+ */
+export function blocklistCannotApply(
 	cwd: string,
 	policy: CloudflareDeploymentPolicy,
 	cache?: RepositoryIdentityCache,
 ): boolean {
-	if (policy.version !== 2 || policy.alchemy.length === 0) return false;
-	const commandRepository = findRepositoryIdentity(cwd, cache);
-	if (commandRepository === undefined) return false;
-	return policy.alchemy.some(
-		(entry) => findRepositoryIdentity(entry.project, cache)?.commonDirectory === commandRepository.commonDirectory,
+	if (policy.workers.length > 0) return false;
+	const location = canonicalPath(cwd);
+	const repository = findRepositoryIdentity(location, cache);
+	const scope = repository?.root ?? location;
+	return !policy.paths.some(
+		(entry) =>
+			isInside(entry.path, scope) ||
+			isInside(scope, entry.path) ||
+			(repository !== undefined &&
+				findRepositoryIdentity(entry.path, cache)?.commonDirectory === repository.commonDirectory),
 	);
 }
 
-/** Authorizes a resolved Wrangler or cf Worker target. */
-export function workerPolicyDecision(
-	target: WorkerDeploymentTarget,
-	policy: CloudflareDeploymentPolicy,
-): CloudflareDeploymentDecision {
-	const environments = policy.workers[target.worker];
-	if (environments === undefined)
-		return denialDecision(
-			`unknown Worker application ${JSON.stringify(target.worker)}; add it to ${POLICY_FILE_NAME} outside the agent session.`,
-		);
-	if (!environments.has(target.environment))
-		return denialDecision(
-			`environment ${JSON.stringify(target.environment)} is not allowed for Worker ${JSON.stringify(target.worker)}; use "default" explicitly for Wrangler's top-level environment.`,
-		);
-	return { _tag: "allow", reason: `Cloudflare deployment allowed for ${target.worker}/${target.environment}.` };
-}
-
-function sameProjectInAnotherWorktree(
-	entryProject: string,
-	targetProject: string,
-	cache: RepositoryIdentityCache | undefined,
-): boolean {
-	const entryRepository = findRepositoryIdentity(entryProject, cache);
-	const targetRepository = findRepositoryIdentity(targetProject, cache);
-	return (
-		entryRepository !== undefined &&
-		targetRepository !== undefined &&
-		entryRepository.commonDirectory === targetRepository.commonDirectory &&
-		relative(entryRepository.root, entryProject) === relative(targetRepository.root, targetProject)
-	);
+function blocksStage(stages: BlockedStages, stage: string): boolean {
+	return stages === undefined || stages.has(stage);
 }
 
 /**
- * Authorizes a resolved Alchemy target. A project matches its policy entry by canonical path, or by the
- * same repository-relative path in another worktree of the same repository.
+ * Decides a resolved Wrangler/cf Worker or Alchemy target against the blocklist. Path entries match the
+ * project (Wrangler config, cf Build Output, or Alchemy entrypoint) and the directory the command runs in.
  */
-export function alchemyPolicyDecision(
-	target: AlchemyDeploymentTarget,
+export function deploymentPolicyDecision(
+	target: WorkerDeploymentTarget | AlchemyDeploymentTarget,
+	cwd: string,
 	policy: CloudflareDeploymentPolicy,
 	cache?: RepositoryIdentityCache,
 ): CloudflareDeploymentDecision {
-	if (policy.version === 1)
-		return denialDecision(`policy authorization for Alchemy requires version 2 of ${POLICY_FILE_NAME}.`);
-	const entry =
-		policy.alchemy.find((candidate) => candidate.project === target.project) ??
-		policy.alchemy.find((candidate) => sameProjectInAnotherWorktree(candidate.project, target.project, cache));
-	if (entry === undefined)
-		return denialDecision(
-			`policy authorization denied unknown Alchemy project ${JSON.stringify(target.project)}; add its canonical entrypoint outside the agent session.`,
-		);
-	if (!entry.stages.has(target.stage))
-		return denialDecision(
-			`policy authorization denied Alchemy stage ${JSON.stringify(target.stage)} for project ${JSON.stringify(target.project)}.`,
-		);
-	if (entry.stack !== undefined && target.stack !== entry.stack)
-		return denialDecision(
-			`policy authorization expected Alchemy stack ${JSON.stringify(entry.stack)}, but project resolution found ${JSON.stringify(target.stack)}.`,
-		);
-	return {
-		_tag: "allow",
-		reason: `Cloudflare Alchemy deployment allowed for ${target.project} at stage ${target.stage}.`,
-	};
+	const isWorker = "worker" in target;
+	const stage = isWorker ? target.environment : target.stage;
+	const description = isWorker
+		? `Worker ${JSON.stringify(target.worker)} environment ${JSON.stringify(stage)}`
+		: `Alchemy project ${JSON.stringify(target.project)} stage ${JSON.stringify(stage)}`;
+	const outsideSession = `; edit ${POLICY_FILE_NAME} outside the agent session to change this.`;
+	if (isWorker) {
+		const worker = policy.workers.find((entry) => entry.name === target.worker && blocksStage(entry.stages, stage));
+		if (worker !== undefined) return denialDecision(`${description} is blocklisted${outsideSession}`);
+	}
+	const locations = [cwd, isWorker ? target.location : target.project];
+	const path = policy.paths.find(
+		(entry) =>
+			blocksStage(entry.stages, stage) && locations.some((location) => isInBlockedPath(entry.path, location, cache)),
+	);
+	if (path !== undefined)
+		return denialDecision(`${description} is inside blocklisted path ${JSON.stringify(path.path)}${outsideSession}`);
+	return { _tag: "allow", reason: `Cloudflare deployment of ${description} is not blocklisted.` };
 }
 
 /** The loaded global policy plus a content hash that detects mid-session changes. */

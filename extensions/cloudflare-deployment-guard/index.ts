@@ -1,8 +1,9 @@
 /**
  * Pi extension: the global Cloudflare deployment guard. Blocks agent bash commands that deploy Workers or
- * Alchemy stacks outside `agent/cloudflare-deployment-allowlist.json`, and agent writes to that policy.
+ * Alchemy stacks listed in `agent/cloudflare-deployment-blocklist.json`, every Worker deletion and Alchemy
+ * destroy, and agent writes to that policy. Other deployments are allowed.
  *
- * Definite denials (an unlisted target, a destroy, a policy write) always block. When the guard cannot
+ * Definite denials (a blocklisted target, a destroy, a policy write) always block. When the guard cannot
  * resolve a command (a dynamic argument, an unreadable script), it asks the user in interactive sessions
  * and blocks in headless ones.
  */
@@ -12,9 +13,8 @@ import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { CloudflareDeploymentBlocked } from "./decision.ts";
 import { createDeploymentEvaluationCache, evaluateCloudflareDeploymentCommand } from "./evaluate.ts";
 import {
-	DENY_ALL_DEPLOYMENT_POLICY,
+	BLOCK_ALL_DEPLOYMENT_POLICY,
 	type LoadedCloudflarePolicy,
-	POLICY_FILE_NAME,
 	POLICY_FILE_PATH,
 	findsCloudflarePolicyMutation,
 	loadCloudflarePolicy,
@@ -45,7 +45,6 @@ export default function cloudflareDeploymentGuardExtension(pi: ExtensionAPI): vo
 	let cachedPolicy: LoadedCloudflarePolicy | undefined;
 	/** Content hash of the policy when the session started; a mid-session change needs the user's approval. */
 	let trustedPolicyHash: string | undefined;
-	let reportedIgnoredEntries = "";
 	const evaluationCache = createDeploymentEvaluationCache();
 	const canonicalPolicyPath = normalizedToolPath(POLICY_FILE_PATH, process.cwd());
 	const ambientEnvironment: Readonly<Record<string, string>> = {
@@ -87,10 +86,10 @@ export default function cloudflareDeploymentGuardExtension(pi: ExtensionAPI): vo
 				).message,
 			};
 
-		// Evaluating against a deny-all policy first avoids reading the policy for unrelated commands.
+		// Evaluating against a block-all policy first avoids reading the policy for unrelated commands.
 		const preflight = evaluateCloudflareDeploymentCommand(
 			command,
-			{ cwd: ctx.cwd, policy: DENY_ALL_DEPLOYMENT_POLICY, environmentVariables: ambientEnvironment },
+			{ cwd: ctx.cwd, policy: BLOCK_ALL_DEPLOYMENT_POLICY, environmentVariables: ambientEnvironment },
 			evaluationCache,
 		);
 		if (preflight._tag !== "block") return;
@@ -98,15 +97,6 @@ export default function cloudflareDeploymentGuardExtension(pi: ExtensionAPI): vo
 		cachedPolicy = loadCloudflarePolicy(cachedPolicy);
 		if (cachedPolicy.result._tag === "err") return { block: true, reason: cachedPolicy.result.error.message };
 		const policy = cachedPolicy.result.value;
-
-		const ignored = (policy.ignoredEntries ?? []).join("\n");
-		if (ignored.length > 0 && ignored !== reportedIgnoredEntries && ctx.hasUI) {
-			reportedIgnoredEntries = ignored;
-			ctx.ui.notify(
-				`Cloudflare deployment guard ignored stale entries in ${POLICY_FILE_NAME}; their projects stay denied:\n${ignored}`,
-				"warning",
-			);
-		}
 
 		trustedPolicyHash ??= cachedPolicy.contentHash;
 		if (cachedPolicy.contentHash !== trustedPolicyHash) {

@@ -5,7 +5,7 @@
  *   npm run replay-sessions -- [--sessions <dir>] [--out <file.json>] [--show-blocks] [--strict]
  *
  * Calls run headless (no UI), in the session's cwd when it still exists, against the live policy.
- * `--strict` evaluates bash commands without the allowlisted-repository exemption, which measures the
+ * `--strict` evaluates bash commands against a policy that blocks every deployment, which measures the
  * parser on every recorded command. Output stays local: session commands can hold private content, so
  * never commit the report.
  */
@@ -16,7 +16,7 @@ import { join } from "node:path";
 
 import { evaluateCloudflareDeploymentCommand } from "../evaluate.ts";
 import cloudflareDeploymentGuardExtension from "../index.ts";
-import { findsCloudflarePolicyMutation, loadCloudflarePolicy } from "../policy.ts";
+import { BLOCK_ALL_DEPLOYMENT_POLICY, findsCloudflarePolicyMutation } from "../policy.ts";
 
 const BLOCK_MARKER = "BLOCKED: Cloudflare deployment guard";
 
@@ -119,21 +119,15 @@ async function main(): Promise<void> {
 	if (handler === undefined) throw new Error("the guard did not register a tool_call handler");
 
 	const strict = process.argv.includes("--strict");
-	const loaded = loadCloudflarePolicy(undefined);
-	if (strict && loaded.result._tag === "err") throw loaded.result.error;
 	const blocks = sessionFilesWithBlocks(sessions).flatMap(recordedBlocks);
 	const results = [];
 	for (const [index, block] of blocks.entries()) {
 		const cwdExists = existsSync(block.cwd);
 		const cwd = cwdExists ? block.cwd : homedir();
 		let decision: { readonly block: boolean; readonly reason: string } | undefined;
-		if (strict && block.toolName === "bash" && typeof block.input.command === "string" && loaded.result._tag === "ok") {
+		if (strict && block.toolName === "bash" && typeof block.input.command === "string") {
 			const command = block.input.command;
-			const evaluated = evaluateCloudflareDeploymentCommand(command, {
-				cwd,
-				policy: loaded.result.value,
-				repositoryExemption: false,
-			});
+			const evaluated = evaluateCloudflareDeploymentCommand(command, { cwd, policy: BLOCK_ALL_DEPLOYMENT_POLICY });
 			if (findsCloudflarePolicyMutation(command, cwd)) decision = { block: true, reason: "policy mutation" };
 			else if (evaluated._tag === "block") decision = { block: true, reason: evaluated.reason };
 		} else decision = await handler({ type: "tool_call", toolName: block.toolName, input: block.input }, { cwd, hasUI: false });

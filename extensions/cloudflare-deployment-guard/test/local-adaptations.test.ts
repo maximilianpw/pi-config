@@ -1,6 +1,7 @@
 /**
- * Behavior this checkout adds to dmmulroy's upstream guard: home-relative policy paths, Bun workspace
+ * Behavior this checkout adds to dmmulroy's upstream guard: home-relative blocked paths, Bun workspace
  * resolution that ignores pnpm-workspace.yaml, case-insensitive policy names, and a git-tracked policy.
+ * The blocklist itself (instead of upstream's allowlist) is covered by the main test file.
  */
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -17,33 +18,25 @@ import {
 	type CloudflareDeploymentPolicy,
 } from "../policy.ts";
 
-function workerPolicy(workers: Readonly<Record<string, readonly string[]>>): CloudflareDeploymentPolicy {
-	const parsed = parseCloudflareDeploymentPolicy({ version: 1, workers });
+function blockWorker(name: string): CloudflareDeploymentPolicy {
+	const parsed = parseCloudflareDeploymentPolicy({ version: 1, workers: [{ name }] });
 	if (parsed._tag !== "ok") assert.fail(parsed.error.message);
 	return parsed.value;
 }
 
-test("expands home-relative Alchemy project paths", (t) => {
+test("expands home-relative blocked paths", (t) => {
 	const home = mkdtempSync(join(tmpdir(), "cloudflare-guard-home-"));
 	t.after(() => rmSync(home, { recursive: true, force: true }));
-	writeFileSync(join(home, "alchemy.run.ts"), "export {};\n");
-	for (const project of ["~/alchemy.run.ts", "$HOME/alchemy.run.ts", "${HOME}/alchemy.run.ts"]) {
-		const parsed = parseCloudflareDeploymentPolicy(
-			{ version: 2, workers: {}, alchemy: [{ project, stages: ["prod"] }] },
-			home,
-		);
-		assert.equal(parsed._tag, "ok", project);
-		if (parsed._tag === "ok" && parsed.value.version === 2)
-			assert.equal(parsed.value.alchemy[0]?.project, realpathSync(join(home, "alchemy.run.ts")));
+	mkdirSync(join(home, "work"));
+	for (const path of ["~/work", "$HOME/work", "${HOME}/work"]) {
+		const parsed = parseCloudflareDeploymentPolicy({ version: 1, paths: [{ path }] }, home);
+		assert.equal(parsed._tag, "ok", path);
+		if (parsed._tag === "ok") assert.equal(parsed.value.paths[0]?.path, realpathSync(join(home, "work")));
 	}
 });
 
-test("rejects relative Alchemy project paths without a home prefix", () => {
-	const parsed = parseCloudflareDeploymentPolicy({
-		version: 2,
-		workers: {},
-		alchemy: [{ project: "Local/example/alchemy.run.ts", stages: ["prod"] }],
-	});
+test("rejects relative blocked paths without a home prefix", () => {
+	const parsed = parseCloudflareDeploymentPolicy({ version: 1, paths: [{ path: "Local/example" }] });
 	assert.equal(parsed._tag, "err");
 	if (parsed._tag === "err") assert.match(parsed.error.message, /must start with/);
 });
@@ -51,11 +44,11 @@ test("rejects relative Alchemy project paths without a home prefix", () => {
 test("the checked-in policy does not hardcode a user's home directory", () => {
 	const policy: unknown = JSON.parse(readFileSync(POLICY_FILE_PATH, "utf8"));
 	assert.ok(policy !== null && typeof policy === "object" && !Array.isArray(policy));
-	const alchemy: unknown = Reflect.get(policy, "alchemy");
-	assert.ok(Array.isArray(alchemy));
-	for (const entry of alchemy) {
+	const paths: unknown = Reflect.get(policy, "paths") ?? [];
+	assert.ok(Array.isArray(paths));
+	for (const entry of paths) {
 		assert.ok(entry !== null && typeof entry === "object");
-		assert.match(String(Reflect.get(entry, "project")), /^(?:~|\$HOME|\$\{HOME\})\//);
+		assert.match(String(Reflect.get(entry, "path")), /^(?:~|\$HOME|\$\{HOME\})\//);
 	}
 });
 
@@ -75,7 +68,7 @@ test("Bun uses its own workspace inventory even when pnpm declares another packa
 	writeFileSync(join(decoy, "package.json"), JSON.stringify({ name: "@example/api", scripts: { ship: "tsc" } }));
 	writeFileSync(join(root, "pnpm-workspace.yaml"), "packages:\n  - decoy\n");
 
-	const denied = workerPolicy({});
+	const denied = blockWorker("example-api");
 	const decide = (command: string) =>
 		evaluateCloudflareDeploymentCommand(command, { cwd: root, policy: denied })._tag;
 	assert.equal(decide("bun run --filter @example/api ship"), "block");
