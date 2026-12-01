@@ -1,26 +1,30 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { AtomicSkillChangeWriter } from "./apply/writer.ts";
-import { DefaultSkillTogglePlanner } from "./apply/planner.ts";
-import { DefaultSkillLocator } from "./discovery/skill-locator.ts";
-import { MinimalFrontmatterPatcher } from "./frontmatter/patcher.ts";
-import { SimpleFrontmatterCodec } from "./frontmatter/parser.ts";
-import { DefaultSkillInventory } from "./inventory/loader.ts";
-import { NodeFileSystem } from "./ports/fs.ts";
+import { join } from "node:path";
+import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { runToggleSkillsCommand } from "./command.ts";
+import { applyOverrides, loadOverrides } from "./overrides.ts";
 
 export default function piSkillToggle(pi: ExtensionAPI) {
-  const fs = new NodeFileSystem();
-  const codec = new SimpleFrontmatterCodec();
-  const patcher = new MinimalFrontmatterPatcher();
-  const locator = new DefaultSkillLocator(fs);
-  const inventory = new DefaultSkillInventory(locator, fs, codec);
-  const planner = new DefaultSkillTogglePlanner(fs, codec, patcher);
-  const writer = new AtomicSkillChangeWriter(fs);
+  const overridesPath = join(getAgentDir(), "skill-toggle.json");
+  let lastLoadError: string | undefined;
+
+  // Pi hands each run a copy of the loaded skills and renders the prompt's skill list from it,
+  // so overrides apply without touching the (often read-only) SKILL.md files.
+  pi.on("before_agent_start", async (event, ctx) => {
+    try {
+      applyOverrides(event.systemPromptOptions.skills, await loadOverrides(overridesPath));
+      lastLoadError = undefined;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message === lastLoadError) return;
+      lastLoadError = message;
+      ctx.ui.notify(`Pi Skill Toggle: overrides not applied: ${message}`, "warning");
+    }
+  });
 
   pi.registerCommand("toggle-skills", {
     description: "Toggle whether skills are agent-invocable or manual-only",
     handler: async (_args, ctx) => {
-      await runToggleSkillsCommand(ctx, { inventory, planner, writer });
+      await runToggleSkillsCommand(ctx, overridesPath);
     },
   });
 }

@@ -26,7 +26,7 @@ Local commands:
 - `/cf-paste <file>`, `/cf-paste-last`, `/cf-review <file>`, `/cf-review-last`, and `/publish-last [1d|7d|30d|90d|never]` upload Markdown to CF Paste; the review variants go through Plannotator first.
 - `/changes` summarizes the working-copy changes with jj or Git.
 - `/find` and `/find-all` search sessions; `/transfer [host]` moves this session to another Rex host.
-- `/toggle-skills` and `/worktrees` manage skills and linked Git worktrees.
+- `/toggle-skills` and `/worktrees` manage skills and linked Git worktrees. Skills are installed read-only, so `/toggle-skills` never edits `SKILL.md`: it saves agent-invocable/manual-only overrides by skill name in `~/.pi/agent/skill-toggle.json` (host-local, untracked) and applies them to the prompt's skill list on each run. Manual-only skills stay available as `/skill:name`.
 
 Pi itself reports working, blocked, and done states to Rex (OSC 7501 program status); extensions mark their dialogs with `blocked`/`blockedKind` instead of writing the escapes themselves. The worktree manager targets repositories using the canonical `.bare` plus linked-checkout layout. Its creation helper is bundled under `extensions/pi-worktrees/scripts/`.
 

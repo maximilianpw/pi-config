@@ -1,7 +1,6 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, type TUI } from "@earendil-works/pi-tui";
 import type { SkillInvocationMode, SkillRecord, SkillToggleUiResult } from "../types.ts";
-import { formatSourceKind } from "../inventory/classifier.ts";
 import { bottomBorder, combineColumns, divider, fit, frameLine, topBorder } from "./render.ts";
 import { filterSkills, modeLabel, toggleMode } from "./view-model.ts";
 
@@ -31,17 +30,17 @@ class SkillToggleOverlay {
     private readonly skills: SkillRecord[],
     private readonly done: (result: SkillToggleUiResult) => void,
   ) {
-    for (const skill of skills) this.desired.set(skill.id, skill.mode);
+    for (const skill of skills) this.desired.set(skill.name, skill.mode);
   }
 
   handleInput(data: string): void {
     if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
-      this.done({ action: "cancel", drafts: this.getDrafts() });
+      this.done({ action: "cancel" });
       return;
     }
 
     if (matchesKey(data, Key.ctrl("s"))) {
-      this.done({ action: "apply", drafts: this.getDrafts() });
+      this.done({ action: "apply", desired: new Map(this.desired) });
       return;
     }
 
@@ -57,8 +56,8 @@ class SkillToggleOverlay {
 
     if (matchesKey(data, Key.space)) {
       const selected = this.getSelectedSkill();
-      if (selected?.editable) {
-        this.desired.set(selected.id, toggleMode(this.desired.get(selected.id) ?? selected.mode));
+      if (selected) {
+        this.desired.set(selected.name, toggleMode(this.desired.get(selected.name) ?? selected.mode));
         this.tui.requestRender();
       }
       return;
@@ -98,7 +97,7 @@ class SkillToggleOverlay {
     ).map((line) => frameLine(this.theme, line, innerWidth));
 
     const footer = [
-      frameLine(this.theme, this.theme.fg("dim", "type search • ↑↓ move • space toggle • ctrl+s apply + reload"), innerWidth),
+      frameLine(this.theme, this.theme.fg("dim", "type search • ↑↓ move • space toggle • ctrl+s save"), innerWidth),
       frameLine(this.theme, this.theme.fg("dim", "esc cancel"), innerWidth),
     ];
 
@@ -119,8 +118,8 @@ class SkillToggleOverlay {
   private renderHeader(innerWidth: number): string {
     const title = this.theme.fg("accent", this.theme.bold("Pi Skill Toggle"));
     const changed = this.getChangedCount();
-    const editable = this.skills.filter((skill) => skill.editable).length;
-    const summary = this.theme.fg("muted", `${this.skills.length} skills • ${editable} editable • ${changed} changed`);
+    const manual = this.skills.filter((skill) => this.desiredMode(skill) === "manual-only").length;
+    const summary = this.theme.fg("muted", `${this.skills.length} skills • ${manual} manual-only • ${changed} changed`);
     const gap = Math.max(1, innerWidth - visibleLength(title) - visibleLength(summary));
     return `${title}${" ".repeat(gap)}${summary}`;
   }
@@ -141,14 +140,14 @@ class SkillToggleOverlay {
 
     for (let i = start; i < end; i += 1) {
       const skill = filtered[i]!;
-      const desired = this.desired.get(skill.id) ?? skill.mode;
+      const desired = this.desiredMode(skill);
       const selected = i === this.selectedIndex;
       const changed = desired !== skill.mode;
       const marker = selected ? "›" : " ";
       const box = desired === "manual-only" ? "◼" : "□";
-      const readonly = skill.editable ? "" : this.theme.fg("warning", " read-only");
+      const overridden = desired !== skill.defaultMode ? this.theme.fg("dim", " (override)") : "";
       const changedMark = changed ? this.theme.fg("accent", " *") : "";
-      const label = `${marker} ${box} ${skill.name}${changedMark}${readonly}`;
+      const label = `${marker} ${box} ${skill.name}${changedMark}${overridden}`;
       lines.push(selected ? this.theme.fg("accent", this.theme.bold(fit(label, width))) : fit(label, width));
       lines.push(this.theme.fg("dim", fit(`    ${modeLabel(desired)} — ${shorten(skill.description || "No description", width - 4)}`, width)));
     }
@@ -164,29 +163,19 @@ class SkillToggleOverlay {
       return pad(lines, height);
     }
 
-    const desired = this.desired.get(skill.id) ?? skill.mode;
+    const desired = this.desiredMode(skill);
     lines.push(this.theme.fg("accent", this.theme.bold(skill.name)));
     lines.push("");
     lines.push(`${this.theme.fg("muted", "Current:")} ${modeLabel(skill.mode)}`);
     lines.push(`${this.theme.fg("muted", "Desired:")} ${modeLabel(desired)}${desired !== skill.mode ? this.theme.fg("accent", " (changed)") : ""}`);
-    lines.push(`${this.theme.fg("muted", "Source:")} ${formatSourceKind(skill.source.kind)}`);
-    lines.push(`${this.theme.fg("muted", "Root:")} ${skill.source.root}`);
-    lines.push(`${this.theme.fg("muted", "Editable:")} ${skill.editable ? "yes" : this.theme.fg("warning", "no")}`);
+    lines.push(`${this.theme.fg("muted", "Default:")} ${modeLabel(skill.defaultMode)} (frontmatter)`);
+    lines.push(`${this.theme.fg("muted", "Source:")} ${skill.source}`);
     lines.push("");
     lines.push(this.theme.fg("muted", "Path:"));
     lines.push(...wrap(skill.filePath, width));
     lines.push("");
     lines.push(this.theme.fg("muted", "Description:"));
     lines.push(...wrap(skill.description || "(missing)", width));
-
-    if (skill.diagnostics.length > 0) {
-      lines.push("");
-      lines.push(this.theme.fg("muted", "Diagnostics:"));
-      for (const diagnostic of skill.diagnostics.slice(0, 4)) {
-        const color = diagnostic.severity === "error" ? "error" : diagnostic.severity === "warning" ? "warning" : "dim";
-        lines.push(...wrap(`- ${diagnostic.message}`, width).map((line) => this.theme.fg(color, line)));
-      }
-    }
 
     return pad(lines, height);
   }
@@ -206,12 +195,12 @@ class SkillToggleOverlay {
     return this.getFilteredSkills()[this.selectedIndex];
   }
 
-  private getDrafts() {
-    return this.skills.map((skill) => ({ skill, desiredMode: this.desired.get(skill.id) ?? skill.mode }));
+  private desiredMode(skill: SkillRecord): SkillInvocationMode {
+    return this.desired.get(skill.name) ?? skill.mode;
   }
 
   private getChangedCount(): number {
-    return this.skills.filter((skill) => (this.desired.get(skill.id) ?? skill.mode) !== skill.mode).length;
+    return this.skills.filter((skill) => this.desiredMode(skill) !== skill.mode).length;
   }
 
   private getPanelHeight(): number {
