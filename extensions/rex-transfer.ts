@@ -70,7 +70,7 @@ export function removePiRexSidecar(rexBlock: string, pid: number, env: NodeJS.Pr
 	}
 }
 
-function rexCliPath(): string {
+export function rexCliPath(): string {
 	const binDir = process.env.REX_BIN_DIR;
 	return binDir ? join(binDir, "rex") : "rex";
 }
