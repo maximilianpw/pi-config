@@ -1,8 +1,9 @@
 {
-  "name": "pi-ask-user-extension",
+  "name": "pi-answer-extension",
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "license": "Apache-2.0",
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
     "test": "node --import tsx --test test/*.test.ts",

@@ -18,8 +18,8 @@
         "typescript": "^7.0.2",
       },
     },
-    "extensions/ask-user": {
-      "name": "pi-ask-user-extension",
+    "extensions/answer": {
+      "name": "pi-answer-extension",
       "version": "0.1.0",
       "devDependencies": {
         "typescript": "^7.0.2",
@@ -427,7 +427,7 @@
 
     "peberminta": ["peberminta@0.9.0", "", {}, "sha512-XIxfHpEuSJbITd1H3EeQwpcZbTLHc+VVr8ANI9t5sit565tsI4/xK3KWTUFE2e6QiangUkh3B0jihzmGnNrRsQ=="],
 
-    "pi-ask-user-extension": ["pi-ask-user-extension@workspace:extensions/ask-user"],
+    "pi-answer-extension": ["pi-answer-extension@workspace:extensions/answer"],
 
     "pi-cfpaste-extension": ["pi-cfpaste-extension@workspace:extensions/cfpaste"],
 
