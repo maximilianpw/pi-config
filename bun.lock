@@ -66,6 +66,13 @@
         "typescript": "^7.0.2",
       },
     },
+    "extensions/secret-env": {
+      "name": "pi-secret-env-extension",
+      "version": "0.1.0",
+      "devDependencies": {
+        "typescript": "^7.0.2",
+      },
+    },
     "extensions/session-finder": {
       "name": "pi-session-finder-extension",
       "version": "0.1.0",
@@ -427,6 +434,8 @@
     "pi-cloudflare-deployment-guard": ["pi-cloudflare-deployment-guard@workspace:extensions/cloudflare-deployment-guard"],
 
     "pi-save-md-extension": ["pi-save-md-extension@workspace:extensions/save-md"],
+
+    "pi-secret-env-extension": ["pi-secret-env-extension@workspace:extensions/secret-env"],
 
     "pi-session-finder-extension": ["pi-session-finder-extension@workspace:extensions/session-finder"],
 
