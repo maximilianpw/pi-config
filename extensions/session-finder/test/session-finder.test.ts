@@ -90,6 +90,8 @@ test("SessionIndexStore indexes, searches, appends incrementally and re-indexes 
     const store = new SessionIndexStore(path.join(root, "index.sqlite"), sessions, () => {});
     await store.refresh();
 
+    assert.equal(store.recent().length, 2);
+    assert.equal(store.recent().find(s => s.sessionId === "sa")?.sessionTitle, "Wire smart-splits to Rex");
     let response = store.search({ query: "smart-splits", roleFilter: [], limit: 50 });
     assert.equal(response.hits.length, 1);
     assert.equal(response.hits[0]!.entryId, "sa-u");
@@ -132,6 +134,8 @@ test("SessionIndexStore indexes, searches, appends incrementally and re-indexes 
     fs.rmSync(fileB);
     await store.refresh();
     assert.equal(store.search({ query: "unrelated", roleFilter: [], limit: 50 }).hits.length, 0);
+
+    assert.deepEqual(store.recent().map(s => s.sessionId), ["sc"]);
 
     // Preview reads the text back from the file, with neighbours.
     const hit = store.search({ query: "brand", roleFilter: [], limit: 50 }).hits[0]!;

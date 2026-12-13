@@ -4,7 +4,7 @@ import type { SkillRecord } from "./types.ts";
 import { showSkillToggleUi } from "./ui/overlay.ts";
 import { modeLabel } from "./ui/view-model.ts";
 
-export async function runToggleSkillsCommand(ctx: ExtensionCommandContext, overridesPath: string): Promise<void> {
+export async function runToggleSkillsCommand(ctx: ExtensionCommandContext, overridesPath: string, applyProfile: (skills: Skill[]) => void): Promise<void> {
   if (ctx.mode !== "tui") {
     ctx.ui.notify("/toggle-skills requires interactive mode", "error");
     return;
@@ -19,7 +19,9 @@ export async function runToggleSkillsCommand(ctx: ExtensionCommandContext, overr
   }
 
   // The session's base options carry the skills as loaded, before any run applied overrides.
-  const skills = toRecords(ctx.getSystemPromptOptions().skills ?? [], overrides);
+  const base = ctx.getSystemPromptOptions().skills ?? [];
+  applyProfile(base);
+  const skills = toRecords(base, overrides);
   if (skills.length === 0) {
     ctx.ui.notify("Pi Skill Toggle: Pi loaded no skills", "info");
     return;

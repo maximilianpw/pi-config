@@ -7,7 +7,25 @@ import {
 	resolveCLIProxyAPIQuotaConnection,
 	type CLIProxyAPIModelQuota,
 } from "../extensions/cliproxyapi/client.ts";
-import { formatCLIProxyAPIQuotaText } from "../extensions/cliproxyapi-usage.ts";
+import { formatCLIProxyAPIQuotaText, quotaReader } from "../extensions/cliproxyapi-usage.ts";
+
+test("quota joins requests within a pool, expires hits, and cancels stale fetches", async () => {
+	let time = 0;
+	const signals: (AbortSignal | undefined)[] = [];
+	const reader = quotaReader({ async getModelQuota(_, options) {
+		signals.push(options?.signal);
+		return null;
+	} }, () => time);
+	const first = reader.read("gpt-6.1-sol");
+	assert.equal(reader.read("gpt-6.3-astra"), first);
+	await first;
+	await reader.read("gpt-6.3-astra");
+	assert.equal(signals.length, 1);
+	time += 16_000;
+	await Promise.all([reader.read("gpt-6.3-astra"), reader.read("grok-4.6")]);
+	assert.equal(signals.length, 3);
+	assert.equal(signals[1]?.aborted, true);
+});
 
 test("requires explicit CLIProxyAPI routing instead of falling back to localhost", () => {
 	assert.throws(
@@ -140,7 +158,17 @@ test("formats a compact footer status", () => {
 			readyAccounts: 1,
 			totalAccounts: 2,
 			fetchedAtMs: 0,
-		}),
-		"quota 44.5% · 1/2 ready",
+		}, 6 * 60_000),
+		"account 44.5% used · 1/2 ready · oldest sample 6m ago",
 	);
+});
+
+test("a fresh fallback account shows when no account is ready", () => {
+	assert.equal(formatCLIProxyAPIQuotaText({
+		provider: "claude",
+		windows: [{ label: "5h", usedPercent: 12, resetAtMs: null }],
+		readyAccounts: 0,
+		totalAccounts: 1,
+		fetchedAtMs: 100,
+	}, 101), "account 12% used · 0/1 ready");
 });

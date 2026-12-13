@@ -1,8 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+import { TPS_STATUS_KEY } from "./shared/session-usage.ts";
+
 const CHARS_PER_ESTIMATED_TOKEN = 4;
 const LIVE_UPDATE_INTERVAL_MS = 200;
-const STATUS_KEY = "tps";
 
 export interface TpsTrackerOptions {
   now?: () => number;
@@ -19,9 +20,9 @@ function visibleOutputTokens(output: number, reasoning: number | undefined) {
   return Math.max(0, safeOutput - safeReasoning);
 }
 
-function setStatus(ctx: ExtensionContext, text: string) {
+function setStatus(ctx: ExtensionContext, text: string | undefined) {
   if (!ctx.hasUI) return;
-  ctx.ui.setStatus(STATUS_KEY, text);
+  ctx.ui.setStatus(TPS_STATUS_KEY, text);
 }
 
 export function createTpsTracker(options: TpsTrackerOptions = {}) {
@@ -35,7 +36,6 @@ export function createTpsTracker(options: TpsTrackerOptions = {}) {
     let stepVisibleCharacters = 0;
     let runVisibleTokens = 0;
     let runStreamMs = 0;
-    let operationActive = false;
     let lastLiveUpdate = Number.NEGATIVE_INFINITY;
 
     function resetStepTracking() {
@@ -52,13 +52,8 @@ export function createTpsTracker(options: TpsTrackerOptions = {}) {
     }
 
     pi.on("agent_start", (_event, ctx) => {
-      if (!operationActive) {
-        resetRunTracking();
-        operationActive = true;
-      } else {
-        resetStepTracking();
-      }
-      setStatus(ctx, ctx.ui.theme.fg("dim", "⏱ generating…"));
+      resetStepTracking();
+      setStatus(ctx, undefined);
     });
 
     pi.on("message_start", (event) => {
@@ -100,19 +95,16 @@ export function createTpsTracker(options: TpsTrackerOptions = {}) {
       lastLiveUpdate = currentTime;
 
       const tps = totalTokens / (totalElapsedMs / 1_000);
-      const theme = ctx.ui.theme;
-      setStatus(
-        ctx,
-        `${theme.fg("accent", `~${tps.toFixed(1)} tok/s`)} ${theme.fg("dim", `(~${totalTokens} tok)`)}`,
-      );
+      setStatus(ctx, ctx.ui.theme.fg("accent", `~${tps.toFixed(1)} tok/s`));
     });
 
-    pi.on("message_end", (event) => {
+    pi.on("message_end", (event, ctx) => {
       if (event.message.role === "user") {
         resetRunTracking();
         return;
       }
       if (event.message.role !== "assistant") return;
+      setStatus(ctx, undefined);
 
       const streamEnd = now();
       const streamStart = stepStartedAt ?? streamEnd;
@@ -129,24 +121,13 @@ export function createTpsTracker(options: TpsTrackerOptions = {}) {
     });
 
     pi.on("agent_settled", (_event, ctx) => {
-      const elapsedSeconds = runStreamMs / 1_000;
-      const tps =
-        runVisibleTokens > 0 && elapsedSeconds > 0
-          ? runVisibleTokens / elapsedSeconds
-          : null;
-      const theme = ctx.ui.theme;
-      setStatus(
-        ctx,
-        tps === null
-          ? theme.fg("dim", "TPS unavailable")
-          : `${theme.fg("accent", `${tps.toFixed(1)} tok/s`)} ${theme.fg("dim", `(${runVisibleTokens} tok / ${elapsedSeconds.toFixed(1)}s)`)}`,
-      );
-      operationActive = false;
-      resetStepTracking();
+      setStatus(ctx, undefined);
+      resetRunTracking();
     });
 
     pi.on("session_shutdown", (_event, ctx) => {
-      if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
+      resetRunTracking();
+      setStatus(ctx, undefined);
     });
   };
 }

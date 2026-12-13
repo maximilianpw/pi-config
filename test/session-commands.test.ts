@@ -4,7 +4,8 @@ import test from "node:test";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 import { conversationSections } from "../extensions/copy-all.ts";
-import { getHandoffMessages } from "../extensions/handoff.ts";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { fleetEvidence, handoffTranscript } from "../extensions/handoff.ts";
 import { createVcsChanges, promptForVcs } from "../extensions/vcs-changes.ts";
 
 let nextId = 0;
@@ -28,21 +29,17 @@ test("/copy-all keeps user and assistant text, marks images, and skips tool call
 });
 
 test("/handoff sends the compaction summary and kept entries, not what compaction dropped", () => {
-  const dropped = user("old request");
-  const kept = user("kept request");
-  const compaction = entry({
-    type: "compaction",
-    summary: "Summary of earlier work",
-    tokensBefore: 1000,
-    firstKeptEntryId: kept.id,
-  });
-  const after = user("new request");
-  const messages = getHandoffMessages([dropped, kept, compaction, after]);
-  assert.deepEqual(
-    messages.map((message) => (message.role === "compactionSummary" ? message.summary : message.role === "user" ? message.content : "")),
-    ["Summary of earlier work", "kept request", "new request"],
-  );
-  assert.equal(getHandoffMessages([dropped, after]).length, 2);
+  const session = SessionManager.inMemory("/test");
+  const add = (content: string) => session.appendMessage({ role: "user", content, timestamp: 0 });
+  add("old request");
+  const kept = add("kept request");
+  session.appendCompaction("Summary of earlier work", kept, 1000);
+  session.appendContextEdit(add("removed"), null);
+  session.appendContextEdit(add("superseded"), { content: "updated" });
+  add("new request");
+  const text = handoffTranscript(session);
+  assert.match(text, /Summary of earlier work.*kept request.*updated.*new request/s);
+  assert.doesNotMatch(text, /old request|removed|superseded/);
 });
 
 test("/changes asks for jj commands in jj repositories, without snapshotting the working copy", async () => {
@@ -62,4 +59,19 @@ test("/changes asks for jj commands in jj repositories, without snapshotting the
   assert.deepEqual(probes, ["jj root --ignore-working-copy"]);
   assert.deepEqual(sent, [promptForVcs("jj")]);
   assert.match(promptForVcs("git"), /git status --short/);
+});
+
+test("/handoff adds only bounded local Fleet results and works without Fleet", async () => {
+  const evidence = await fleetEvidence({
+    exec: async (name, args, options) => {
+      assert.equal(name, "fleet");
+      assert.deepEqual(args, ["handoff", "--json"]);
+      assert.equal(options?.cwd, "/repo");
+      const jobs = ["check · stale after edits\nline", 42, "a", "b", "c", "d", "excluded"];
+      return { stdout: JSON.stringify({ jobs, logs: "private" }), stderr: "", code: 0, killed: false, truncated: false };
+    },
+  }, "/repo");
+  assert.match(evidence, /check · stale after edits line/);
+  assert.doesNotMatch(evidence, /private|excluded|42/);
+  assert.equal(await fleetEvidence({ exec: async () => { throw new Error("missing"); } }, "/repo"), "");
 });

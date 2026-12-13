@@ -79,243 +79,81 @@ function setupTracker() {
   };
 }
 
-test("aggregates visible output throughput across model steps and excludes tool time", () => {
+function startStep(tracker: ReturnType<typeof setupTracker>, at: number) {
+  tracker.setTime(at);
+  tracker.emit("message_start", { message: assistantMessage() });
+  tracker.emit("message_update", {
+    message: assistantMessage(), assistantMessageEvent: { type: "thinking_start" },
+  });
+}
+
+function streamText(tracker: ReturnType<typeof setupTracker>, at: number, characters: number) {
+  tracker.setTime(at);
+  tracker.emit("message_update", {
+    message: assistantMessage(), assistantMessageEvent: { type: "text_delta", delta: "x".repeat(characters) },
+  });
+}
+
+test("live throughput excludes reasoning tokens and tool time but includes reasoning time", () => {
   const tracker = setupTracker();
-
-  tracker.emit("agent_start", { type: "agent_start" });
-  tracker.setTime(50);
-  tracker.emit("message_end", {
-    type: "message_end",
-    message: { role: "user", content: "Question", timestamp: 50 },
-  });
-
-  tracker.setTime(100);
-  tracker.emit("message_start", {
-    type: "message_start",
-    message: assistantMessage(),
-  });
-  tracker.setTime(200);
-  tracker.emit("message_update", {
-    type: "message_update",
-    message: assistantMessage(),
-    assistantMessageEvent: {
-      type: "thinking_start",
-      contentIndex: 0,
-      partial: assistantMessage(),
-    },
-  });
+  tracker.emit("agent_start", {});
+  startStep(tracker, 200);
   tracker.setTime(1_200);
-  tracker.emit("message_end", {
-    type: "message_end",
-    message: assistantMessage({ output: 30, reasoning: 10 }),
-  });
-
-  tracker.setTime(5_000);
-  tracker.emit("message_start", {
-    type: "message_start",
-    message: assistantMessage(),
-  });
-  tracker.setTime(5_100);
-  tracker.emit("message_update", {
-    type: "message_update",
-    message: assistantMessage(),
-    assistantMessageEvent: {
-      type: "toolcall_start",
-      contentIndex: 0,
-      partial: assistantMessage(),
-    },
-  });
-  tracker.setTime(7_100);
-  tracker.emit("message_end", {
-    type: "message_end",
-    message: assistantMessage({ output: 50, reasoning: 20 }),
-  });
-
-  tracker.setTime(20_000);
-  tracker.emit("agent_settled", { type: "agent_settled" });
-
-  assert.equal(tracker.statuses.at(-1), "16.7 tok/s (50 tok / 3.0s)");
+  tracker.emit("message_end", { message: assistantMessage({ output: 30, reasoning: 10 }) });
+  startStep(tracker, 5_100);
+  streamText(tracker, 7_100, 120);
+  assert.equal(tracker.statuses.at(-1), "~16.7 tok/s");
+  tracker.emit("message_end", { message: assistantMessage({ output: 40 }) });
+  assert.equal(tracker.statuses.at(-1), undefined);
 });
 
-test("keeps live TPS approximate and excludes thinking characters", () => {
+test("does not show a placeholder or count thinking characters", () => {
   const tracker = setupTracker();
-
-  tracker.emit("agent_start", { type: "agent_start" });
-  tracker.setTime(100);
-  tracker.emit("message_start", {
-    type: "message_start",
-    message: assistantMessage(),
-  });
-  tracker.setTime(200);
-  tracker.emit("message_update", {
-    type: "message_update",
-    message: assistantMessage(),
-    assistantMessageEvent: {
-      type: "thinking_start",
-      contentIndex: 0,
-      partial: assistantMessage(),
-    },
-  });
+  tracker.emit("agent_start", {});
+  startStep(tracker, 200);
   tracker.setTime(1_000);
   tracker.emit("message_update", {
-    type: "message_update",
-    message: assistantMessage(),
-    assistantMessageEvent: {
-      type: "thinking_delta",
-      contentIndex: 0,
-      delta: "x".repeat(400),
-      partial: assistantMessage(),
-    },
+    message: assistantMessage(), assistantMessageEvent: { type: "thinking_delta", delta: "x".repeat(400) },
   });
-
-  assert.equal(tracker.statuses.at(-1), "⏱ generating…");
-
-  tracker.setTime(1_200);
-  tracker.emit("message_update", {
-    type: "message_update",
-    message: assistantMessage(),
-    assistantMessageEvent: {
-      type: "text_delta",
-      contentIndex: 1,
-      delta: "x".repeat(40),
-      partial: assistantMessage(),
-    },
-  });
-
-  assert.equal(tracker.statuses.at(-1), "~10.0 tok/s (~10 tok)");
+  assert.equal(tracker.statuses.at(-1), undefined);
+  streamText(tracker, 1_200, 40);
+  assert.equal(tracker.statuses.at(-1), "~10.0 tok/s");
 });
 
 test("includes reasoning-only stream time in the aggregate denominator", () => {
   const tracker = setupTracker();
-
-  tracker.emit("agent_start", { type: "agent_start" });
-  tracker.setTime(100);
-  tracker.emit("message_start", {
-    type: "message_start",
-    message: assistantMessage(),
-  });
-  tracker.setTime(200);
-  tracker.emit("message_update", {
-    type: "message_update",
-    message: assistantMessage(),
-    assistantMessageEvent: {
-      type: "thinking_start",
-      contentIndex: 0,
-      partial: assistantMessage(),
-    },
-  });
+  tracker.emit("agent_start", {});
+  startStep(tracker, 200);
   tracker.setTime(1_200);
-  tracker.emit("message_end", {
-    type: "message_end",
-    message: assistantMessage({ output: 20, reasoning: 20 }),
-  });
-
-  tracker.setTime(2_000);
-  tracker.emit("message_start", {
-    type: "message_start",
-    message: assistantMessage(),
-  });
-  tracker.setTime(2_100);
-  tracker.emit("message_update", {
-    type: "message_update",
-    message: assistantMessage(),
-    assistantMessageEvent: {
-      type: "text_start",
-      contentIndex: 0,
-      partial: assistantMessage(),
-    },
-  });
-  tracker.setTime(3_100);
-  tracker.emit("message_end", {
-    type: "message_end",
-    message: assistantMessage({ output: 20, reasoning: 0 }),
-  });
-  tracker.emit("agent_settled", { type: "agent_settled" });
-
-  assert.equal(tracker.statuses.at(-1), "10.0 tok/s (20 tok / 2.0s)");
+  tracker.emit("message_end", { message: assistantMessage({ output: 20, reasoning: 20 }) });
+  startStep(tracker, 2_100);
+  streamText(tracker, 3_100, 80);
+  assert.equal(tracker.statuses.at(-1), "~10.0 tok/s");
 });
 
-test("keeps continuation steps until settlement and resets the next operation", () => {
+test("keeps continuation steps until settlement, clears the rate and resets the next operation", () => {
   const tracker = setupTracker();
-
-  tracker.emit("agent_start", { type: "agent_start" });
-  tracker.setTime(100);
-  tracker.emit("message_start", {
-    type: "message_start",
-    message: assistantMessage(),
-  });
-  tracker.setTime(200);
-  tracker.emit("message_update", {
-    type: "message_update",
-    message: assistantMessage(),
-    assistantMessageEvent: {
-      type: "text_start",
-      contentIndex: 0,
-      partial: assistantMessage(),
-    },
-  });
+  tracker.emit("agent_start", {});
+  startStep(tracker, 200);
   tracker.setTime(1_200);
-  tracker.emit("message_end", {
-    type: "message_end",
-    message: assistantMessage({ output: 10 }),
-  });
-
-  tracker.emit("agent_start", { type: "agent_start" });
-  tracker.setTime(2_000);
-  tracker.emit("message_start", {
-    type: "message_start",
-    message: assistantMessage(),
-  });
-  tracker.setTime(2_100);
-  tracker.emit("message_update", {
-    type: "message_update",
-    message: assistantMessage(),
-    assistantMessageEvent: {
-      type: "text_start",
-      contentIndex: 0,
-      partial: assistantMessage(),
-    },
-  });
-  tracker.setTime(3_100);
-  tracker.emit("message_end", {
-    type: "message_end",
-    message: assistantMessage({ output: 30 }),
-  });
-  tracker.emit("agent_settled", { type: "agent_settled" });
-
-  assert.equal(tracker.statuses.at(-1), "20.0 tok/s (40 tok / 2.0s)");
-
-  tracker.emit("agent_start", { type: "agent_start" });
-  tracker.setTime(4_000);
-  tracker.emit("message_start", {
-    type: "message_start",
-    message: assistantMessage(),
-  });
-  tracker.setTime(4_100);
-  tracker.emit("message_update", {
-    type: "message_update",
-    message: assistantMessage(),
-    assistantMessageEvent: {
-      type: "text_start",
-      contentIndex: 0,
-      partial: assistantMessage(),
-    },
-  });
-  tracker.setTime(6_100);
-  tracker.emit("message_end", {
-    type: "message_end",
-    message: assistantMessage({ output: 20 }),
-  });
-  tracker.emit("agent_settled", { type: "agent_settled" });
-
-  assert.equal(tracker.statuses.at(-1), "10.0 tok/s (20 tok / 2.0s)");
+  tracker.emit("message_end", { message: assistantMessage({ output: 10 }) });
+  tracker.emit("agent_start", {});
+  startStep(tracker, 2_100);
+  streamText(tracker, 3_100, 120);
+  assert.equal(tracker.statuses.at(-1), "~20.0 tok/s");
+  tracker.emit("agent_settled", {});
+  assert.equal(tracker.statuses.at(-1), undefined);
+  tracker.emit("agent_start", {});
+  startStep(tracker, 4_100);
+  streamText(tracker, 6_100, 80);
+  assert.equal(tracker.statuses.at(-1), "~10.0 tok/s");
+  tracker.emit("session_shutdown", {});
+  assert.equal(tracker.statuses.at(-1), undefined);
 });
 
-test("reports unavailable when the provider reports no visible output or stream time", () => {
+test("settlement with no visible output leaves the footer quiet", () => {
   const tracker = setupTracker();
-
-  tracker.emit("agent_start", { type: "agent_start" });
-  tracker.emit("agent_settled", { type: "agent_settled" });
-
-  assert.equal(tracker.statuses.at(-1), "TPS unavailable");
+  tracker.emit("agent_start", {});
+  tracker.emit("agent_settled", {});
+  assert.equal(tracker.statuses.at(-1), undefined);
 });

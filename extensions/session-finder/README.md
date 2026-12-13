@@ -1,5 +1,7 @@
 # session-finder
 
+`/sessions [filter]` lists the 200 most recently modified sessions using the same index. Filter by title or directory. Enter focuses an identified live Herdr pane or confirms before loading a saved session. This is a local snapshot, not a lock or a Fleet status query.
+
 Telescope-style search over pi sessions.
 
 Ported from [dmmulroy/.dotfiles](https://github.com/dmmulroy/.dotfiles) at `b20510f`. Local adaptation: one
@@ -72,7 +74,7 @@ reveal.ts          scrolls pi's transcript (private internals, see below)
   (`name: primary-arg` + other args), full tool results, user `!` commands.
 - **Incremental:** pi only appends to session files, so each file is indexed from
   its stored byte offset. A file that shrank or changed inode is re-indexed.
-  Deleted files drop out. Indexing runs on `/find-all` and 15 s after pi starts.
+  Deleted files drop out. Indexing runs on demand and warms up 15 s after interactive startup only.
 - **Queries:** each term is split into trigrams, ANDed in FTS5 (phrase queries need
   `detail=full`), then every candidate is checked against the real text.
   The worker yields between files, so searches stay responsive while indexing.

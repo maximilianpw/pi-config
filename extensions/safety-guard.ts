@@ -10,6 +10,8 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+import { GIT_ENV_PREFIX } from "./shared/vcs.ts";
+import { withHerdrDialog } from "./shared/herdr-dialog.ts";
 import { protectedPathReason, secretFileLabel, type ProtectedPathReason } from "./shared/protected-paths.ts";
 import {
   createShellState,
@@ -307,11 +309,9 @@ function inspectUnparsedBash(command: string): BashInspection {
   };
 }
 
-const GIT_ENV_PREFIX = "export GIT_EDITOR=true GIT_SEQUENCE_EDITOR=true GIT_MERGE_AUTOEDIT=no\n";
-
-async function confirmDanger(ctx: ExtensionContext, title: string, details: string) {
+async function confirmDanger(pi: ExtensionAPI, ctx: ExtensionContext, title: string, details: string) {
   if (!ctx.hasUI) return false;
-  return ctx.ui.confirm(title, details, { timeout: 30_000 });
+  return withHerdrDialog(pi, title, () => ctx.ui.confirm(title, details, { timeout: 30_000 }));
 }
 
 export default function (pi: ExtensionAPI) {
@@ -331,7 +331,7 @@ export default function (pi: ExtensionAPI) {
       if (typeof input.path !== "string") return undefined;
       const label = secretFileLabel(input.path, ctx.cwd);
       if (!label) return undefined;
-      const allowed = await confirmDanger(ctx, "Read a secrets file", `${input.path} (${label})\n\nAllow reading it?`);
+      const allowed = await confirmDanger(pi, ctx, "Read a secrets file", `${input.path} (${label})\n\nAllow reading it?`);
       return allowed ? undefined : { block: true, reason: `Reading ${label} needs the user's approval.` };
     }
 
@@ -343,7 +343,7 @@ export default function (pi: ExtensionAPI) {
 
     if (inspection.dangers.length > 0) {
       const labels = inspection.dangers.join(", ");
-      const allowed = await confirmDanger(ctx, "Dangerous bash command", `${labels}:\n\n${command}\n\nAllow this command?`);
+      const allowed = await confirmDanger(pi, ctx, "Dangerous bash command", `${labels}:\n\n${command}\n\nAllow this command?`);
       if (!allowed) return { block: true, reason: `Dangerous command blocked: ${labels}` };
     }
 

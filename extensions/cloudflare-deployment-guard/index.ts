@@ -10,6 +10,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 
+import { withHerdrDialog } from "../shared/herdr-dialog.ts";
 import { CloudflareDeploymentBlocked } from "./decision.ts";
 import { createDeploymentEvaluationCache, evaluateCloudflareDeploymentCommand } from "./evaluate.ts";
 import {
@@ -102,7 +103,7 @@ export default function cloudflareDeploymentGuardExtension(pi: ExtensionAPI): vo
 		if (cachedPolicy.contentHash !== trustedPolicyHash) {
 			const trusted =
 				ctx.hasUI &&
-				(await ctx.ui.confirm(
+				await withHerdrDialog(pi, "Cloudflare policy changed", () => ctx.ui.confirm(
 					"Cloudflare deployment policy changed",
 					`${POLICY_FILE_PATH} changed during this session. Trust the new policy for deployment decisions?`,
 				));
@@ -129,10 +130,10 @@ export default function cloudflareDeploymentGuardExtension(pi: ExtensionAPI): vo
 				block: true,
 				reason: `${decision.reason} Run the deployment command directly, or ask the user to approve it in an interactive session.`,
 			};
-		const approved = await ctx.ui.confirm(
+		const approved = await withHerdrDialog(pi, "Cloudflare deployment", () => ctx.ui.confirm(
 			"Cloudflare deployment guard",
 			`${decision.reason.replace(BLOCKED_PREFIX, "")}\n\n$ ${command.length > 1_200 ? `${command.slice(0, 1_200)}…` : command}\n\nAllow this command once?`,
-		);
+		));
 		if (approved) return;
 		return { block: true, reason: `${decision.reason} The user declined it.` };
 	});

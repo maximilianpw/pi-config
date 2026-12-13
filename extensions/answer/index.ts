@@ -19,6 +19,7 @@
  * 4. Submits the compiled answers when done
  */
 
+import { redactAuxiliaryPrompt } from "../shared/auxiliary-prompt.ts";
 import { parseJsonWithRepair, type Model, type Api, type UserMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { BorderedLoader } from "@earendil-works/pi-coding-agent";
@@ -503,6 +504,7 @@ export default function (pi: ExtensionAPI) {
 
 			// Select the best model for extraction.
 			const extractionModel = await selectExtractionModel(ctx.model, ctx.modelRegistry);
+			const questionText = redactAuxiliaryPrompt(pi, lastAssistantText);
 
 			// Run extraction with loader UI
 			const extractionOutcome = await ctx.ui.custom<ExtractionOutcome>((tui, theme, _kb, done) => {
@@ -512,7 +514,7 @@ export default function (pi: ExtensionAPI) {
 				const doExtract = async (): Promise<ExtractionOutcome> => {
 					const userMessage: UserMessage = {
 						role: "user",
-						content: [{ type: "text", text: lastAssistantText! }],
+						content: [{ type: "text", text: questionText }],
 						timestamp: Date.now(),
 					};
 

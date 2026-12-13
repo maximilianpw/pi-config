@@ -20,6 +20,7 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
+import { withHerdrDialog } from "./shared/herdr-dialog.ts";
 import { secretFileLabel } from "./shared/protected-paths.ts";
 
 export type TerminalBrowserRun = { readonly stdout: string; readonly stderr: string; readonly code: number };
@@ -113,7 +114,7 @@ export class BrowserSession {
   async release(cwd: string): Promise<void> {
     if (!this.indicatorShowing || this.key === undefined) return;
     this.indicatorShowing = false;
-    await this.run(["action", "--browser", this.key, "done"], { cwd }).catch(() => undefined);
+    await this.run(["action", "--browser", this.key, "done"], { cwd, signal: AbortSignal.timeout(1_500) }).catch(() => undefined);
   }
 
   private async openPane(target: string | undefined, call: BrowserCall): Promise<BrowserToolResult> {
@@ -310,7 +311,7 @@ export default function terminalBrowserExtension(pi: ExtensionAPI): void {
         browser: params.browser,
         cwd: ctx.cwd,
         signal,
-        confirm: async (title, message) => (ctx.hasUI ? ctx.ui.confirm(title, message) : undefined),
+        confirm: async (title, message) => (ctx.hasUI ? withHerdrDialog(pi, "Browser permission", () => ctx.ui.confirm(title, message)) : undefined),
       });
     },
     renderCall(args, theme) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import {
   createRefreshCoordinator,
   createVcsStatusWidget,
@@ -22,8 +23,8 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function context(cwd: string, writes: Array<string[] | undefined> = []) {
-  return {
+function context(cwd: string, writes: Array<string[] | undefined> = [], capture?: (widget: Component) => void) {
+  const ctx = {
     cwd,
     hasUI: true,
     model: {
@@ -37,21 +38,7 @@ function context(cwd: string, writes: Array<string[] | undefined> = []) {
       return { tokens: 105_536, contextWindow: 272_000, percent: 38.8 };
     },
     sessionManager: {
-      getEntries() {
-        return [{
-          type: "message",
-          message: {
-            role: "assistant",
-            usage: {
-              input: 103_000,
-              output: 18_000,
-              cacheRead: 4_100_000,
-              cacheWrite: 0,
-              cost: { total: 0 },
-            },
-          },
-        }];
-      },
+      getLeafId: () => "a",
     },
     ui: {
       theme: {
@@ -59,11 +46,15 @@ function context(cwd: string, writes: Array<string[] | undefined> = []) {
           return text;
         },
       },
-      setWidget(_id: string, value: string[] | undefined) {
-        writes.push(value);
+      setWidget(_id: string, factory?: (tui: TUI, theme: Theme) => Component) {
+        // SAFETY: the status widget uses only the theme and render width, not the TUI instance.
+        const widget = factory?.({} as TUI, ctx.ui.theme);
+        if (widget) capture?.(widget);
+        writes.push(widget && [...widget.render(100)]);
       },
     },
   } as unknown as ExtensionContext;
+  return ctx;
 }
 
 async function nextMicrotask() {
@@ -189,7 +180,8 @@ test("stop and restart invalidate old work and suppress post-shutdown writes", a
 
   newSummary.resolve("current");
   await newRequest;
-  assert.deepEqual(writes, [["GPT 5.6 Luna › think:high ›  new › current"]]);
+  assert.equal(writes.length, 1);
+  assert.match(writes[0]![0]!, /^ GPT 5.6 Luna › think:high ›  new › current +━━━───── 39%$/);
 });
 
 test("updateWidget skips work without UI and suppresses stale success and failure", async () => {
@@ -210,10 +202,9 @@ test("updateWidget skips work without UI and suppresses stale success and failur
 });
 
 test("formats model, reasoning, project, and VCS into the prompt status bar", () => {
-  assert.equal(
-    formatStatusBar(context("/Users/max/pi-config"), " main · 7 changed files"),
-    "GPT 5.6 Luna › think:high ›  pi-config ›  main · 7 changed files",
-  );
+  const line = formatStatusBar(context("/Users/max/pi-config"), " main · 7 files", 80, 38.8);
+  assert.match(line, /^GPT 5.6 Luna › think:high ›  pi-config ›  main · 7 files +━━━───── 39%$/);
+  assert.equal(visibleWidth(line), 80);
   assert.equal(projectName("/Users/max", "/Users/max"), "~");
 });
 
@@ -225,8 +216,8 @@ test("colors the prompt status bar by semantic segment", () => {
   } as unknown as Theme;
   const line = formatStatusBar(
     context("/Users/max/pi-config"),
-    " main · 7 changed files",
-    taggedTheme,
+    " main · 7 files",
+    800, 70, taggedTheme,
   );
   assert.match(line, /<customMessageLabel>GPT 5\.6 Luna<\/customMessageLabel>/);
   assert.match(
@@ -235,7 +226,49 @@ test("colors the prompt status bar by semantic segment", () => {
   );
   assert.match(line, /<mdLink><\/mdLink> <success>pi-config<\/success>/);
   assert.match(line, /<warning><\/warning> <success>main<\/success>/);
-  assert.match(line, /<dim>7 changed files<\/dim>/);
+  assert.match(line, /<dim>7 files<\/dim>/);
+  assert.match(line, /<dim>.*70%<\/dim>$/);
+  for (const [percent, color] of [[71, "warning"], [90, "warning"], [91, "error"]] as const) {
+    const status = formatStatusBar(context("/repo"), undefined, 800, percent, taggedTheme);
+    assert.ok(status.endsWith(`${percent}%</${color}>`));
+  }
+});
+
+test("a live widget fits split panes, tracks compaction and caches usage between entries", async () => {
+  let widget: Component | undefined;
+  const ctx = context("/pi-config", [], w => { widget = w; });
+  let leaf = "a";
+  let calls = 0;
+  Object.assign(ctx.model!, { name: "GPT 6.3 Astra via CLIProxyAPI" });
+  Object.assign(ctx.sessionManager, { getLeafId: () => leaf });
+  Object.assign(ctx, { getContextUsage: () => { calls++; return { percent: leaf === "a" ? 25 : null }; } });
+  await updateWidget(ctx, () => true, async () => " main · 3 files");
+  assert.ok(widget);
+  assert.match(widget.render(100)[0]!, /^ GPT 6.3 Astra › think:high .*━━────── 25%$/);
+  assert.match(widget.render(48)[0]!, /^ Astra › high › pi-config › main +◔ 25%$/);
+  for (let width = 1; width <= 120; width++) {
+    const line: string | undefined = widget.render(width)[0];
+    assert.ok(line !== undefined && visibleWidth(line) <= width);
+  }
+  assert.equal(calls, 1);
+  leaf = "compaction";
+  assert.match(widget.render(48)[0]!, /—$/);
+  assert.equal(calls, 2);
+});
+
+test("context updates do not change which labels fit", () => {
+  const ctx = context("/pi-config");
+  for (const width of [48, 65, 72, 80]) {
+    const labels = [null, 9, 10, 99, 100].map(percent =>
+      formatStatusBar(ctx, " main · 12 files", width, percent).split(/ {2,}/)[0]);
+    assert.equal(new Set(labels).size, 1);
+  }
+});
+
+test("VCS failure leaves the prompt and context available", async () => {
+  const writes: Array<string[] | undefined> = [];
+  await updateWidget(context("/repo", writes), () => true, async () => { throw new Error("offline"); });
+  assert.match(writes[0]![0]!, /repo +━━━───── 39%$/);
 });
 
 test("getSummary preserves jj and git display behavior", async () => {
@@ -245,7 +278,7 @@ test("getSummary preserves jj and git display behavior", async () => {
     assert.deepEqual(args.slice(0, 4), ["log", "-r", "@", "--no-graph"]);
     return "abc123\ndescription\n2";
   };
-  assert.equal(await getSummary("/repo", jjRun), "󱗆 abc123 · description · 2 changed files");
+  assert.equal(await getSummary("/repo", jjRun), "󱗆 abc123 · description · 2 files");
 
   const gitRun: RunVcsCommand = async (command, args) => {
     if (command === "jj") throw new Error("not jj");
@@ -253,14 +286,14 @@ test("getSummary preserves jj and git display behavior", async () => {
     assert.deepEqual(args, ["--no-optional-locks", "status", "--porcelain=v2", "--branch"]);
     return "# branch.oid deadbeefcafe\n# branch.head main\n1 .M N... 100644 100644 100644 a b file.ts";
   };
-  assert.equal(await getSummary("/repo", gitRun), " main · 1 changed file");
+  assert.equal(await getSummary("/repo", gitRun), " main · 1 file");
 
   const detachedRun: RunVcsCommand = async (command, args) => {
     if (command === "jj") throw new Error("not jj");
     if (args[0] === "rev-parse") return "/repo";
     return "# branch.oid deadbeefcafe\n# branch.head (detached)\n? new.ts\n? other.ts";
   };
-  assert.equal(await getSummary("/repo", detachedRun), " detached deadbee · 2 changed files");
+  assert.equal(await getSummary("/repo", detachedRun), " detached deadbee · 2 files");
 });
 
 test("createSummarizer detects the repository once and re-probes directories without one", async () => {
@@ -276,9 +309,9 @@ test("createSummarizer detects the repository once and re-probes directories wit
 
   assert.equal(await summarize("/repo"), undefined);
   repo = true;
-  assert.equal(await summarize("/repo"), " main · 0 changed files");
+  assert.equal(await summarize("/repo"), " main · 0 files");
   calls.length = 0;
-  assert.equal(await summarize("/repo"), " main · 0 changed files");
+  assert.equal(await summarize("/repo"), " main · 0 files");
   assert.deepEqual(calls, ["git --no-optional-locks"]);
 });
 
@@ -345,8 +378,8 @@ for (const event of ["model_select", "thinking_level_select"]) {
     await nextMicrotask();
     await nextMicrotask();
 
-    assert.deepEqual(writes.at(-1), [formatStatusBar(switched, "clean")]);
-    assert.match(writes.at(-1)![0]!, /^Claude Opus 5\.5 › think:low › /);
+    assert.deepEqual(writes.at(-1), [" " + formatStatusBar(switched, "clean", 98, 38.8)]);
+    assert.match(writes.at(-1)![0]!, /^ Claude Opus 5\.5 › think:low › /);
     assert.equal(summaries, 1);
     await handlers.get("session_shutdown")!({}, ctx);
   });

@@ -204,6 +204,7 @@ test("startup refresh serves the stored catalog, or the fallback, without fetchi
 
 		const fromFallback = await refreshModels(refreshContext({}));
 		assert.ok(fromFallback.some((model) => model.id === "gpt-6.1-sol"));
+		assert.ok(fromFallback.some((model) => model.id === "gpt-6.3-astra"));
 		assert.equal(fetchCalls(), 0);
 	} finally {
 		globalThis.fetch = originalFetch;

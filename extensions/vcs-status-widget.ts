@@ -1,4 +1,5 @@
 import { basename, parse, resolve } from "node:path";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -14,7 +15,7 @@ const WIDGET_ID = "vcs-status-widget";
 
 function changedFileLabel(count: number) {
   const fileLabel = count === 1 ? "file" : "files";
-  return `${count} changed ${fileLabel}`;
+  return `${count} ${fileLabel}`;
 }
 
 export function projectName(cwd: string, home = process.env.HOME ?? process.env.USERPROFILE) {
@@ -60,20 +61,73 @@ function rainbowText(text: string, theme: Theme) {
     .join("");
 }
 
+function contextMeter(theme: Theme, percent: number | null | undefined, compact: boolean) {
+  if (percent == null || !Number.isFinite(percent)) return theme.fg("dim", "—");
+  const used = Math.max(0, Math.min(100, percent));
+  const fill = Math.round(used * 8 / 100);
+  const gauge = compact
+    ? "○◔◑◕●"[Math.round(used / 25)]
+    : "━".repeat(fill) + "─".repeat(8 - fill);
+  const color = percent > 90 ? "error" : percent > 70 ? "warning" : "dim";
+  return theme.fg(color, `${gauge} ${Math.round(percent)}%`);
+}
+
 export function formatStatusBar(
   ctx: ExtensionContext,
   vcsSummary: string | undefined,
+  width: number,
+  percent: number | null | undefined,
   theme: Theme = ctx.ui.theme,
 ) {
-  const modelName = ctx.model?.name ?? ctx.model?.id ?? "no-model";
-  const model = theme.fg("customMessageLabel", modelName);
+  const name = (ctx.model?.name ?? ctx.model?.id ?? "no-model").replace(/ via CLIProxyAPI\b/, "");
   const thinkingLevel: ThinkingLevel = ctx.thinkingLevel ?? "off";
-  const thinking = ctx.model?.reasoning
-    ? separator(theme) + rainbowText(`think:${thinkingLevel}`, theme)
-    : "";
-  const project = separator(theme) + `${theme.fg("mdLink", "")} ${theme.fg("success", projectName(ctx.cwd))}`;
-  const vcs = vcsSummary ? separator(theme) + colorVcsSummary(vcsSummary, theme) : "";
-  return model + thinking + project + vcs;
+  const project = theme.fg("success", projectName(ctx.cwd));
+  const sep = separator(theme);
+  const label = (compact: boolean) => {
+    const model = compact
+      ? name.replace(/^GPT [\d.]+ (Astra|Sol|Luna)\b/, "$1").replace(/^Claude (Opus|Fable) [\d.]+$/, "$1")
+      : name;
+    const parts = [theme.fg("customMessageLabel", model)];
+    if (ctx.model?.reasoning) parts.push(rainbowText(compact ? thinkingLevel : `think:${thinkingLevel}`, theme));
+    parts.push(compact ? project : theme.fg("mdLink", "") + " " + project);
+    if (vcsSummary) {
+      const head = vcsSummary.split(" · ", 1)[0]!.replace(/^(?:|󱗆) /u, "");
+      parts.push(compact ? theme.fg("success", head) : colorVcsSummary(vcsSummary, theme));
+    }
+    return parts.join(sep);
+  };
+
+  // Reserve the widest reading even while usage is unknown after compaction.
+  const full = label(false);
+  const fullWidth = visibleWidth(full);
+  const wideRoom = width - visibleWidth("  ━━━━━━━━ 100%");
+  const narrowRoom = width - visibleWidth("  ● 100%");
+  const compactMeter = width < 72 || (fullWidth > wideRoom && fullWidth <= narrowRoom);
+  const meter = contextMeter(theme, percent, compactMeter);
+  const room = width - visibleWidth(meter);
+  if (room < 4) return truncateToWidth(meter, width, "");
+  const available = compactMeter ? narrowRoom : wideRoom;
+  const left = fullWidth <= available ? full : truncateToWidth(label(true), Math.max(1, available), "…");
+  return left + " ".repeat(room - visibleWidth(left)) + meter;
+}
+
+function showWidget(ctx: ExtensionContext, summary: string | undefined) {
+  ctx.ui.setWidget(WIDGET_ID, (_tui, theme) => {
+    // Pi projects the branch to compute usage. Don't repeat that for spinner frames or resizes.
+    let cached: { leaf: string | null; model: ExtensionContext["model"]; percent: number | null | undefined } | undefined;
+    return {
+      invalidate() {},
+      render(width) {
+        const leaf = ctx.sessionManager.getLeafId();
+        const model = ctx.model;
+        if (!cached || cached.leaf !== leaf || cached.model !== model) {
+          cached = { leaf, model, percent: ctx.getContextUsage()?.percent };
+        }
+        const inset = width > 10 ? " " : "";
+        return [inset + formatStatusBar(ctx, summary, width - inset.length * 2, cached.percent, theme)];
+      },
+    };
+  });
 }
 
 const JJ_SUMMARY_TEMPLATE =
@@ -103,7 +157,7 @@ async function getGitSummary(cwd: string, runCommand: RunVcsCommand) {
     else if (line.length > 0 && !line.startsWith("#")) changed += 1;
   }
   const label = branch && branch !== "(detached)" ? branch : `detached ${oid.slice(0, 7)}`;
-  return ` ${label} · ${changedFileLabel(changed)}`;
+  return ` ${label} · ${changedFileLabel(changed)}`;
 }
 
 /**
@@ -131,14 +185,9 @@ export async function updateWidget(
 ) {
   if (!ctx.hasUI) return;
 
-  try {
-    const summary = await summarize(ctx.cwd);
-    if (!isCurrent()) return;
-    ctx.ui.setWidget(WIDGET_ID, [formatStatusBar(ctx, summary, ctx.ui.theme)]);
-  } catch {
-    if (!isCurrent()) return;
-    ctx.ui.setWidget(WIDGET_ID, undefined);
-  }
+  // A failed repository probe must not hide the model or the context meter.
+  const summary = await summarize(ctx.cwd).catch(() => undefined);
+  if (isCurrent()) showWidget(ctx, summary);
 }
 
 type Refresh = (ctx: ExtensionContext, isCurrent: () => boolean) => Promise<void>;
@@ -246,7 +295,7 @@ export function createVcsStatusWidget(options: VcsStatusWidgetOptions = {}) {
         void refresh.request(ctx);
         return;
       }
-      ctx.ui.setWidget(WIDGET_ID, [formatStatusBar(ctx, lastSummary.summary, ctx.ui.theme)]);
+      showWidget(ctx, lastSummary.summary);
     };
 
     pi.on("session_start", async (_event, ctx) => {

@@ -4,7 +4,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import type { IndexProgress, SessionDocPreview, SessionSearchRequest, SessionSearchResponse } from "./index-store.ts";
+import type { IndexProgress, RecentSession, SessionDocPreview, SessionSearchRequest, SessionSearchResponse } from "./index-store.ts";
 import type { SessionIndexWorkerRequest } from "./worker.ts";
 
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void };
@@ -86,6 +86,10 @@ export class SessionIndexClient {
   /** Index new and changed session files in the background. */
   refresh(): void {
     this.ensureWorker().postMessage({ type: "refresh" } satisfies SessionIndexWorkerRequest);
+  }
+
+  recent(): Promise<RecentSession[]> {
+    return this.request((id) => ({ type: "recent", id }));
   }
 
   search(request: SessionSearchRequest): Promise<SessionSearchResponse> {

@@ -154,7 +154,6 @@ export interface CLIProxyAPIModelQuota {
 }
 
 export interface GetCLIProxyAPIModelQuotaOptions {
-	force?: boolean;
 	signal?: AbortSignal;
 }
 

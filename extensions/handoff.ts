@@ -1,12 +1,12 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { redactAuxiliaryPrompt } from "./shared/auxiliary-prompt.ts";
 import { type Message, uuidv7 } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BorderedLoader, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 
 const SYSTEM_PROMPT = `You are a context transfer assistant. Given a conversation history and the user's goal for a new thread, generate a focused prompt that:
 
 1. Summarizes relevant context from the conversation: decisions, approaches, constraints, and key findings.
-2. Lists relevant files discussed or modified.
+2. Preserves the original goal, explicit human constraints, unresolved decisions, and relevant files. Distinguish verified outcomes from planned checks.
 3. Clearly states the next task based on the user's goal.
 4. Is self-contained so the new thread can proceed without the old conversation.
 
@@ -22,42 +22,27 @@ Use this shape:
 ## Task
 ...`;
 
-function entryToMessage(entry: SessionEntry): AgentMessage | undefined {
-  if (entry.type === "message") return entry.message;
-  if (entry.type === "compaction") {
-    return {
-      role: "compactionSummary",
-      summary: entry.summary,
-      tokensBefore: entry.tokensBefore,
-      timestamp: new Date(entry.timestamp).getTime(),
-    };
-  }
-  return undefined;
+export function handoffTranscript(session: ExtensionContext["sessionManager"]) {
+  const { messages } = session.buildSessionProjection();
+  return serializeConversation(convertToLlm(messages.filter((message) => message.role !== "system")));
 }
 
-/** The branch as the model sees it: the latest compaction summary, its kept entries, and what follows. */
-export function getHandoffMessages(branch: SessionEntry[]): AgentMessage[] {
-  let compactionIndex = -1;
-  for (let i = branch.length - 1; i >= 0; i--) {
-    if (branch[i].type === "compaction") {
-      compactionIndex = i;
-      break;
-    }
+// Include only bounded job summaries in the editable draft. Older Fleet
+// versions and directories without job history need no special setup.
+export async function fleetEvidence(pi: Pick<ExtensionAPI, "exec">, cwd: string): Promise<string> {
+  try {
+    const reply = await pi.exec("fleet", ["handoff", "--json"], { cwd, timeout: 3500 });
+    if (reply.code !== 0 || reply.killed || reply.truncated) return "";
+    const data: unknown = JSON.parse(reply.stdout);
+    if (!data || typeof data !== "object" || !("jobs" in data) || !Array.isArray(data.jobs)) return "";
+    const jobs = data.jobs
+      .filter((job): job is string => typeof job === "string")
+      .slice(0, 5)
+      .map((job) => "- " + job.replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 240));
+    return jobs.length ? "\n\n## Recent local jobs (recorded at handoff)\n" + jobs.join("\n") : "";
+  } catch {
+    return "";
   }
-
-  if (compactionIndex < 0) {
-    return branch.map(entryToMessage).filter((message): message is AgentMessage => message !== undefined);
-  }
-
-  const compaction = branch[compactionIndex];
-  const firstKeptIndex =
-    compaction.type === "compaction" ? branch.findIndex((entry) => entry.id === compaction.firstKeptEntryId) : -1;
-  const compactedBranch = [
-    compaction,
-    ...(firstKeptIndex >= 0 ? branch.slice(firstKeptIndex, compactionIndex) : []),
-    ...branch.slice(compactionIndex + 1),
-  ];
-  return compactedBranch.map(entryToMessage).filter((message): message is AgentMessage => message !== undefined);
 }
 
 type HandoffGeneration =
@@ -87,13 +72,12 @@ export default function (pi: ExtensionAPI) {
 
       await ctx.waitForIdle();
 
-      const messages = getHandoffMessages(ctx.sessionManager.getBranch());
-      if (messages.length === 0) {
+      const conversationText = handoffTranscript(ctx.sessionManager);
+      if (!conversationText.trim()) {
         ctx.ui.notify("No conversation to hand off", "error");
         return;
       }
 
-      const conversationText = serializeConversation(convertToLlm(messages));
       const currentSessionFile = ctx.sessionManager.getSessionFile();
 
       const model = ctx.model;
@@ -107,7 +91,7 @@ export default function (pi: ExtensionAPI) {
             content: [
               {
                 type: "text",
-                text: `## Conversation History\n\n${conversationText}\n\n## User's Goal for New Thread\n\n${goal}`,
+                text: redactAuxiliaryPrompt(pi, `## Conversation History\n\n${conversationText}\n\n## User's Goal for New Thread\n\n${goal}`),
               },
             ],
             timestamp: Date.now(),
@@ -154,7 +138,8 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(`Handoff generation failed: ${generation.message}`, "error");
         return;
       }
-      const generatedPrompt = generation.prompt;
+      const evidence = await fleetEvidence(pi, ctx.cwd);
+      const generatedPrompt = generation.prompt + redactAuxiliaryPrompt(pi, evidence);
 
       const editedPrompt = await ctx.ui.editor("Edit handoff prompt", generatedPrompt);
       if (editedPrompt === undefined) {

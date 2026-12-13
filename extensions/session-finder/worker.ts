@@ -7,6 +7,7 @@ import { SessionIndexStore, type SessionSearchRequest } from "./index-store.ts";
 
 export type SessionIndexWorkerRequest =
   | { type: "refresh" }
+  | { type: "recent"; id: number }
   | { type: "search"; id: number; request: SessionSearchRequest }
   | { type: "preview"; id: number; docId: number; query: string };
 
@@ -22,7 +23,7 @@ try {
   throw error;
 }
 
-port.on("message", (message: SessionIndexWorkerRequest) => {
+port.on("message", async (message: SessionIndexWorkerRequest) => {
   if (message.type === "refresh") {
     store.refresh().catch((error: unknown) => {
       port.postMessage({ type: "error", message: error instanceof Error ? error.message : String(error) });
@@ -30,6 +31,11 @@ port.on("message", (message: SessionIndexWorkerRequest) => {
     return;
   }
   try {
+    if (message.type === "recent") {
+      await store.refresh();
+      port.postMessage({ type: "result", id: message.id, result: store.recent() });
+      return;
+    }
     const result = message.type === "search" ? store.search(message.request) : store.preview(message.docId, message.query);
     port.postMessage({ type: "result", id: message.id, result });
   } catch (error) {

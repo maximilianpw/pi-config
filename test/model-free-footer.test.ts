@@ -5,7 +5,8 @@ import type {
   ReadonlyFooterDataProvider,
   Theme,
 } from "@earendil-works/pi-coding-agent";
-import { computeSessionUsage, installModelFreeFooter } from "../extensions/model-free-footer.ts";
+import { computeSessionUsage } from "../extensions/shared/session-usage.ts";
+import { installModelFreeFooter } from "../extensions/model-free-footer.ts";
 
 type FooterFactory = Exclude<Parameters<ExtensionContext["ui"]["setFooter"]>[0], undefined>;
 
@@ -41,12 +42,13 @@ function context() {
   } as unknown as ExtensionContext;
 }
 
+const statuses = new Map([["quota", "quota 58% · 2/2 ready MCP 0/1"]]);
 const footerData = {
   getGitBranch() {
     return "main";
   },
   getExtensionStatuses() {
-    return new Map([["quota", "quota 58% · 2/2 ready MCP 0/1"]]);
+    return new Map(statuses);
   },
   getAvailableProviderCount() {
     return 2;
@@ -56,7 +58,7 @@ const footerData = {
   },
 } satisfies ReadonlyFooterDataProvider;
 
-test("lines up extension statuses on the left and usage on the right", () => {
+test("footer is quiet when idle and puts live throughput on the right", () => {
   let factory: FooterFactory | undefined;
   installModelFreeFooter(context(), (next) => {
     factory = next;
@@ -68,10 +70,12 @@ test("lines up extension statuses on the left and usage on the right", () => {
     plainTheme,
     footerData,
   );
-  const lines = component.render(100);
-  assert.equal(lines.length, 1);
-  assert.equal(lines[0]?.length, 100);
-  assert.match(lines[0] ?? "", /^quota 58% · 2\/2 ready MCP 0\/1 +3\.1%\/272k \(auto\)$/);
+  assert.deepEqual(component.render(100), ["quota 58% · 2/2 ready MCP 0/1"]);
+  statuses.set("tps", "~42.0 tok/s");
+  const [line] = component.render(100);
+  statuses.delete("tps");
+  assert.equal(line?.length, 100);
+  assert.match(line ?? "", /^quota 58% · 2\/2 ready MCP 0\/1 +~42.0 tok\/s$/);
 });
 
 const usage = (input: number, cost: number) => ({
@@ -101,7 +105,7 @@ test("footer rescans entries only when the leaf moves", () => {
     getLeafId: () => leaf,
     getEntries: () => {
       scans += 1;
-      return [];
+      return [{ type: "usage", usage: usage(100, 0.25) }];
     },
   });
   let factory: FooterFactory | undefined;
@@ -109,7 +113,7 @@ test("footer rescans entries only when the leaf moves", () => {
     factory = next;
   });
   const component = factory!({ requestRender() {} } as never, plainTheme, footerData);
-  component.render(80);
+  assert.match(component.render(80)[0]!, / +\$0\.250$/);
   component.render(80);
   assert.equal(scans, 1);
   leaf = "b";

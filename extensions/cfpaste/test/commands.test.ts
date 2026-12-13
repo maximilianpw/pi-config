@@ -31,6 +31,7 @@ function bindRunnerActions(runner: ExtensionRunner, feedback: string[]): void {
 		sendMessage: () => undefined,
 		sendUserMessage: (content) => feedback.push(typeof content === "string" ? content : content.filter((block) => block.type === "text").map((block) => block.text).join("")),
 		appendEntry: () => undefined,
+		appendUsage: () => undefined,
 		setSessionName: () => undefined,
 		getSessionName: () => undefined,
 		setLabel: () => undefined,

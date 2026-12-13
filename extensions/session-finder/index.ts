@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { type ExtensionAPI, type ExtensionCommandContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
+import { openSessionDashboard } from "./dashboard.ts";
 import { CurrentSessionSearch } from "./current-search.ts";
 import { extractSessionDocParts, type RawSessionEntry } from "./extract.ts";
 import { SessionIndexClient } from "./index-client.ts";
@@ -120,7 +121,7 @@ async function openInCurrentSession(ctx: ExtensionCommandContext, hit: SessionSe
   revealSoon(ctx, revealTargetFor(hit, entry));
 }
 
-async function openInOtherSession(ctx: ExtensionCommandContext, hit: SessionSearchHit): Promise<void> {
+async function confirmSession(ctx: ExtensionCommandContext, hit: Pick<SessionSearchHit, "sessionPath" | "sessionTitle" | "cwd">): Promise<boolean> {
   const title = hit.sessionTitle || path.basename(hit.sessionPath);
   const lines = [title, hit.cwd, "", "The current session stays saved."];
   // Pi has no cross-process lock: a session written to recently may be open in another pi.
@@ -136,11 +137,16 @@ async function openInOtherSession(ctx: ExtensionCommandContext, hit: SessionSear
     lines.push(`Warning: changed ${minutesAgo < 1 ? "under a minute" : `${Math.round(minutesAgo)} min`} ago; it may be open in another pi window.`);
   }
   const ok = await ctx.ui.confirm("Load session?", lines.join("\n"), { blockedKind: "question" });
-  if (!ok) return;
-  if (!ctx.isIdle()) {
+  if (!ok) return false;
+  if (!ctx.isIdle() || ctx.hasPendingMessages()) {
     ctx.ui.notify("Wait for the agent to finish before switching session.", "warning");
-    return;
+    return false;
   }
+  return true;
+}
+
+async function openInOtherSession(ctx: ExtensionCommandContext, hit: SessionSearchHit): Promise<void> {
+  if (!await confirmSession(ctx, hit)) return;
   // Only plain data crosses into withSession: the old ctx is stale after the switch.
   const entryId = hit.entryId;
   const hitData: SessionSearchHit = { ...hit };
@@ -211,6 +217,13 @@ async function runFinder(ctx: ExtensionCommandContext, scope: SessionFinderScope
 }
 
 export default function sessionFinder(pi: ExtensionAPI): void {
+  pi.registerCommand("sessions", {
+    description: "Recent local sessions · focus a running Herdr pane or resume a saved session",
+    async handler(args, ctx) {
+      if (ctx.mode !== "tui") return;
+      await openSessionDashboard(pi, ctx, sessionIndexClient(), args.trim(), confirmSession);
+    },
+  });
   pi.registerCommand("find", {
     description: "Find messages in this session (Telescope-style). C-s switches to all sessions.",
     handler: async (args, ctx) => runFinder(ctx, "current", args.trim()),
@@ -221,14 +234,16 @@ export default function sessionFinder(pi: ExtensionAPI): void {
     handler: async (args, ctx) => runFinder(ctx, "all", args.trim()),
   });
 
-  pi.on("session_start", (event) => {
+  let warmup: ReturnType<typeof setTimeout> | undefined;
+  pi.on("session_start", (event, ctx) => {
     // Keep the index warm: after startup, index new session data in the background.
-    if (event.reason !== "startup") return;
-    const timer = setTimeout(() => sessionIndexClient().refresh(), 15_000);
-    timer.unref();
+    if (ctx.mode !== "tui" || event.reason !== "startup") return;
+    warmup = setTimeout(() => sessionIndexClient().refresh(), 15_000);
+    warmup.unref();
   });
 
   pi.on("session_shutdown", async (event) => {
+    clearTimeout(warmup);
     // A reload loads new extension code; start a fresh worker with it.
     if (event.reason === "reload") await disposeSessionIndexClient();
   });

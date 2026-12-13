@@ -22,6 +22,7 @@ import {
   truncateToWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { withHerdrDialog } from "../shared/herdr-dialog.ts";
 import { Type, type Static } from "typebox";
 import {
   MIN_SECRET_LENGTH,
@@ -51,12 +52,13 @@ interface RequestSecretDetails {
 type PromptResult = { value: string } | null;
 
 function promptForSecret(
+  pi: ExtensionAPI,
   ctx: ExtensionContext,
   name: string,
   reason: string,
   signal: AbortSignal | undefined,
 ): Promise<PromptResult> {
-  return ctx.ui.custom<PromptResult>(
+  return withHerdrDialog(pi, "Secret requested", () => ctx.ui.custom<PromptResult>(
     (tui, theme, _keybindings, done) => {
       let settled = false;
       let tooShort = false;
@@ -134,11 +136,14 @@ function promptForSecret(
       };
     },
     { blocked: { kind: "auth", message: `Secret requested: $${name}` } },
-  );
+  ));
 }
 
 export default function secretEnv(pi: ExtensionAPI) {
   const store = new SecretStore();
+  const unsubscribe = pi.events.on("secret-env:redact", (apply) => {
+    if (typeof apply === "function") apply((text: string) => store.redactText(text));
+  });
 
   pi.registerTool({
     name: "request_secret",
@@ -180,6 +185,7 @@ export default function secretEnv(pi: ExtensionAPI) {
 
       const shadows = store.shadowsExisting(params.name);
       const result = await promptForSecret(
+        pi,
         ctx,
         params.name,
         shadows
@@ -252,6 +258,7 @@ export default function secretEnv(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", () => {
+    unsubscribe();
     store.clear();
   });
 
@@ -305,6 +312,7 @@ export default function secretEnv(pi: ExtensionAPI) {
           return;
         }
         const result = await promptForSecret(
+          pi,
           ctx,
           name,
           "Set by you with /secrets; available to bash commands as an environment variable.",

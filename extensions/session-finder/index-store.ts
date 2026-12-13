@@ -26,6 +26,14 @@ import {
 
 const SCHEMA_VERSION = 1;
 
+export interface RecentSession {
+  sessionPath: string;
+  sessionId: string;
+  sessionTitle: string;
+  cwd: string;
+  modified: number;
+}
+
 export interface SessionSearchHit {
   docId: number;
   sessionPath: string;
@@ -142,7 +150,7 @@ export class SessionIndexStore {
   private readonly insertFts: StatementSync;
   private readonly sessionsDir: string;
   private readonly onProgress: (progress: IndexProgress) => void;
-  private indexing = false;
+  private indexing: Promise<void> | undefined;
   private rescanRequested = false;
   progress: IndexProgress = { phase: "idle", filesDone: 0, filesTotal: 0, docs: 0 };
 
@@ -215,16 +223,20 @@ export class SessionIndexStore {
   async refresh(): Promise<void> {
     if (this.indexing) {
       this.rescanRequested = true;
-      return;
+      return this.indexing;
     }
-    this.indexing = true;
+    this.indexing = this.drainRefreshes();
+    return this.indexing;
+  }
+
+  private async drainRefreshes(): Promise<void> {
     try {
       do {
         this.rescanRequested = false;
         await this.refreshOnce();
       } while (this.rescanRequested);
     } finally {
-      this.indexing = false;
+      this.indexing = undefined;
       this.progress = { ...this.progress, phase: "idle" };
       this.onProgress(this.progress);
     }
@@ -464,6 +476,17 @@ export class SessionIndexStore {
     if (row.tool) hit.tool = row.tool;
     if (row.tool_call_id) hit.toolCallId = row.tool_call_id;
     return hit;
+  }
+
+  recent(): RecentSession[] {
+    return this.db.prepare(
+      `SELECT path AS sessionPath, session_id AS sessionId, cwd, mtime_ms AS modified,
+              coalesce(nullif(name, ''), title) AS sessionTitle
+       FROM session_files WHERE session_id <> '' ORDER BY mtime_ms DESC LIMIT 200`,
+    ).all().map(row => ({
+      sessionPath: String(row.sessionPath), sessionId: String(row.sessionId), cwd: String(row.cwd),
+      modified: Number(row.modified), sessionTitle: String(row.sessionTitle),
+    }));
   }
 
   search(request: SessionSearchRequest): SessionSearchResponse {

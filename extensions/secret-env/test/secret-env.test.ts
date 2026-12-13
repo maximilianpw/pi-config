@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { redactAuxiliaryPrompt } from "../../shared/auxiliary-prompt.ts";
+import { createEventBus, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import secretEnv, { type RequestSecretInput } from "../index.ts";
 import { SecretStore, secretNameProblem } from "../secrets.ts";
@@ -20,13 +21,17 @@ function load() {
   let tool: ToolDefinition | undefined;
   const handlers = new Map<string, Handler>();
   // SAFETY: the test API implements only the registration methods secret-env calls at load time.
+  const events = createEventBus();
+  const statuses: unknown[] = [];
+  events.on("herdr:blocked", (state) => { statuses.push(state); });
   secretEnv({
+    events,
     registerTool: (definition: ToolDefinition) => (tool = definition),
     registerCommand: () => {},
     on: (event: string, handler: Handler) => handlers.set(event, handler),
   } as unknown as ExtensionAPI);
   assert.ok(tool);
-  return { tool, handlers };
+  return { tool, handlers, events, statuses };
 }
 
 /** Runs request_secret in a fake TUI, typing `keys` into the masked prompt. */
@@ -51,12 +56,14 @@ async function request(tool: ToolDefinition, name: string, keys: readonly string
 
 test("a typed secret is exported, masked on screen, and redacted from tool output and context", async () => {
   const name = "SECRET_ENV_TEST_TOKEN";
-  const { tool, handlers } = load();
+  const { tool, handlers, events, statuses } = load();
   try {
     const { result, screens } = await request(tool, name, [`\x1b[200~${SECRET}\x1b[201~`, "\r"]);
 
     assert.equal(result.details.outcome, "stored");
     assert.equal(process.env[name], SECRET);
+    assert.deepEqual(statuses, [{ active: true, label: "Secret requested" }, { active: false }]);
+    assert.equal(redactAuxiliaryPrompt({ events }, SECRET), `[secret:${name}]`);
     assert.ok(!JSON.stringify(result).includes(SECRET));
     assert.ok(screens.every((screen) => !screen.includes(SECRET)));
     assert.match(screens[0] ?? "", /•{10}/);
@@ -101,6 +108,15 @@ test("reserved and malformed names are refused", async () => {
   assert.equal(secretNameProblem("GITHUB_TOKEN"), undefined);
   const { tool } = load();
   await assert.rejects(tool.execute("call", { name: "PATH", reason: "x" }, undefined, undefined, { mode: "tui" }));
+});
+
+test("replacing a previously absent variable never restores an unmasked secret", () => {
+  const env = {};
+  const store = new SecretStore(env);
+  store.set("TEST_VAR", "mock-first");
+  store.set("TEST_VAR", "mock-second");
+  store.clear();
+  assert.deepEqual(env, {});
 });
 
 test("clearing restores a shadowed variable", () => {

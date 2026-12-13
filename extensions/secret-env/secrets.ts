@@ -95,7 +95,8 @@ export class SecretStore {
       throw new Error(`A secret needs at least ${MIN_SECRET_LENGTH} characters to be redacted reliably.`);
     }
 
-    const previous = this.#entries.get(name)?.previous ?? this.#env[name];
+    const existing = this.#entries.get(name);
+    const previous = existing ? existing.previous : this.#env[name];
     this.#entries.set(name, { value, previous });
     this.#env[name] = value;
     this.#rebuildPatterns();
